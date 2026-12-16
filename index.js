@@ -1,11 +1,12 @@
 'use strict';
 /* =============================================================================
-   Fatbot3000 v2 — บอท D&D ปรับแต่งได้ (ไฟล์เดียวจบ)
+   Fatbot3000 v2.1 — บอท D&D ปรับแต่งได้ (ไฟล์เดียวจบ)
    ต้องมีตัวแปร TOKEN (ใส่ในไฟล์ .env หรือช่อง Environment ของโฮสต์)
    เพิ่มบอทเข้าเซิร์ฟเวอร์แล้วคำสั่งจะลงทะเบียนเองอัตโนมัติ
 ============================================================================= */
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 // ---------- โหลด .env (ไม่ต้องพึ่งแพ็กเกจเพิ่ม) ----------
 (function loadEnv() {
@@ -79,6 +80,7 @@ const SETTING_KEYS = {
   player_edit: { label: 'ผู้เล่นแก้ชีทตัวเองได้', o: (s) => s, k: 'playerEdit' },
   crit: { label: 'คริติคอล (nat 20 ทอยดาเมจเพิ่ม)', o: (s) => s, k: 'crit' },
   aliases: { label: 'ชื่อย่อคำสั่ง (/char /inv)', o: (s) => s, k: 'aliases' },
+  cloud_backup: { label: 'สำรองข้อมูลขึ้นคลาวด์อัตโนมัติ (ช่อง dnd-bot-backup)', o: (s) => s, k: 'cloudBackup' },
 };
 const settingsText = (s) => Object.entries(SETTING_KEYS).map(([key, d]) => `${d.o(s)[d.k] ? '🟢' : '⚫'} ${d.label} (\`${key}\`)`).join('\n');
 
@@ -93,7 +95,7 @@ function G(gid) {
   s.autosay ||= {}; s.autosay.enabled ??= true; s.autosay.channels ||= []; s.autosay.categories ||= [];
   s.reply ||= {}; s.reply.show ??= true; s.reply.ping ??= true; s.reply.both ??= true;
   s.playerEdit ??= true; s.crit ??= true; s.paused ??= false; s.maxChars ??= 5; s.dmRole ??= null;
-  s.statusBox ??= true; s.aliases ??= false; s.storageChannel ??= null;
+  s.statusBox ??= true; s.aliases ??= false; s.storageChannel ??= null; s.backupChannel ??= null; s.cloudBackup ??= true; s.lastBackupHash ??= '';
   g.users ||= {}; g.items ||= {}; g.combats ||= {}; g.logs ||= []; g.msgMap ||= {}; g.npcs ||= {}; g.effects ||= {};
   return g;
 }
@@ -316,23 +318,7 @@ async function avatarUrl(ent) {
   }
   return isUrl(ent.avatar) ? ent.avatar : null;
 }
-async function storageChannel(guild, g) {
-  const id = g.settings.storageChannel;
-  if (id) { const ch = await guild.channels.fetch(id).catch(() => null); if (ch?.isTextBased()) return ch; }
-  try {
-    const ch = await guild.channels.create({
-      name: 'dnd-bot-storage', type: ChannelType.GuildText, topic: 'ที่เก็บรูปตัวละครของบอท — ห้ามลบข้อความในช่องนี้',
-      permissionOverwrites: [
-        { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
-        { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.AttachFiles, PermissionFlagsBits.ReadMessageHistory] },
-      ],
-      reason: 'ที่เก็บรูปตัวละคร',
-    });
-    g.settings.storageChannel = ch.id; save(); return ch;
-  } catch {
-    throw new UErr('บอทยังไม่มีที่เก็บรูป — ให้แอดมินสร้างช่องส่วนตัวให้บอทเข้าถึงได้ แล้วใช้ /admin storage (หรือให้สิทธิ์ Manage Channels แก่บอท)');
-  }
-}
+const storageChannel = (guild, g) => privateChannel(guild, g, 'storageChannel', 'dnd-bot-storage', 'ที่เก็บรูปตัวละครของบอท — ห้ามลบข้อความในช่องนี้');
 async function storeImage(i, g, att) {
   if (!att.contentType?.startsWith('image/')) throw new UErr('ไฟล์ต้องเป็นรูปภาพ');
   if (att.size > 8 * 1024 * 1024) throw new UErr('รูปใหญ่เกิน 8MB');
@@ -369,7 +355,7 @@ async function sendAs(channel, ent, user, payload) {
 function rememberMsg(g, msgId, userId, ent, rl = '') {
   g.msgMap[msgId] = { userId, charId: ent.id, charName: ent.name, rl, t: Date.now() };
   const k = Object.keys(g.msgMap);
-  if (k.length > 3500) for (const x of k.slice(0, k.length - 3000)) delete g.msgMap[x];
+  if (k.length > 2000) for (const x of k.slice(0, k.length - 1500)) delete g.msgMap[x];
   save();
 }
 function autosayCovers(g, channel) {
@@ -454,8 +440,81 @@ const modInt = (o) => o.setName('mod').setDescription('แต้มเต๋า�
 const turnsInt = (o) => o.setName('turns').setDescription('ระยะเวลา (จำนวนเทิร์น) ไม่ใส่ = ติดจนกว่าจะลบ').setMinValue(1).setMaxValue(99);
 
 function logA(g, i, text) { g.logs.push({ t: Date.now(), u: i.user.id, text }); if (g.logs.length > 200) g.logs.splice(0, g.logs.length - 200); save(); }
-function autoBackup(gid) {
-  try { const dir = path.join(DATA_DIR, 'backups'); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, `${gid}-${Date.now()}.json`), JSON.stringify(db.guilds[gid])); } catch (e) { console.error('สำรองอัตโนมัติไม่สำเร็จ', e.message); }
+const stableJson = (g) => JSON.stringify(g, (k, v) => (k === 'lastBackupHash' || k === 'msgMap' ? undefined : v));
+const mb = (n) => (n / 1048576).toFixed(1);
+async function dirSize(p) {
+  let n = 0;
+  try {
+    for (const e of await fs.promises.readdir(p, { withFileTypes: true })) {
+      const f = path.join(p, e.name);
+      if (e.isDirectory()) n += await dirSize(f); else n += (await fs.promises.stat(f).catch(() => null))?.size || 0;
+    }
+  } catch { /* ไม่มีโฟลเดอร์ */ }
+  return n;
+}
+function pruneLocalBackups(keep = 3) {
+  try {
+    const dir = path.join(DATA_DIR, 'backups');
+    const files = fs.readdirSync(dir).map((f) => ({ f, t: fs.statSync(path.join(dir, f)).mtimeMs })).sort((a, b) => b.t - a.t);
+    for (const x of files.slice(keep)) fs.unlinkSync(path.join(dir, x.f));
+  } catch { /* ไม่มีโฟลเดอร์ */ }
+}
+function localBackup(gid) {
+  try { const dir = path.join(DATA_DIR, 'backups'); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, `${gid}-${Date.now()}.json`), stableJson(db.guilds[gid])); pruneLocalBackups(); }
+  catch (e) { console.error('สำรองในเครื่องไม่สำเร็จ', e.message); }
+}
+// ช่องส่วนตัวบน Discord (คลาวด์ฟรี) สำหรับเก็บรูป/ไฟล์สำรอง แยกจากข้อมูลส่วนอื่น — ไม่กินพื้นที่โฮสต์
+async function privateChannel(guild, g, key, name, topic) {
+  const id = g.settings[key];
+  if (id) { const ch = await guild.channels.fetch(id).catch(() => null); if (ch?.isTextBased()) return ch; }
+  const me = guild.members.me;
+  const found = guild.channels.cache.find((c) => c.type === ChannelType.GuildText && c.name === name
+    && c.permissionsFor(me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.AttachFiles, PermissionFlagsBits.ReadMessageHistory]));
+  if (found) { g.settings[key] = found.id; save(); return found; }
+  try {
+    const ch = await guild.channels.create({
+      name, type: ChannelType.GuildText, topic, reason: 'ที่เก็บข้อมูลของบอท',
+      permissionOverwrites: [
+        { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+        { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.AttachFiles, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.ManageMessages] },
+      ],
+    });
+    g.settings[key] = ch.id; save(); return ch;
+  } catch {
+    throw new UErr(`บอทสร้างช่อง ${name} ไม่ได้ — ให้สิทธิ์ Manage Channels แก่บอท หรือสร้างช่องส่วนตัวเองแล้วตั้งด้วย /admin (option: storage)`);
+  }
+}
+async function cloudBackup(guild, g, reason = 'อัตโนมัติ') {
+  const ch = await privateChannel(guild, g, 'backupChannel', 'dnd-bot-backup', 'ไฟล์สำรองข้อมูลของบอท — ห้ามลบข้อความในช่องนี้');
+  const json = stableJson(g);
+  const m = await ch.send({ content: `📦 สำรองข้อมูล (${reason}) · <t:${Math.floor(Date.now() / 1000)}:f>`, files: [{ attachment: Buffer.from(json), name: `backup-${guild.id}-${Date.now()}.json` }], allowedMentions: { parse: [] } });
+  g.settings.lastBackupHash = crypto.createHash('md5').update(json).digest('hex'); save();
+  const msgs = await ch.messages.fetch({ limit: 100 }).catch(() => null); // เก็บไว้เฉพาะ 10 ไฟล์ล่าสุด
+  if (msgs) {
+    const mine = [...msgs.values()].filter((x) => x.author.id === client.user.id && x.attachments.size).sort((a, b) => b.createdTimestamp - a.createdTimestamp);
+    for (const old of mine.slice(10)) await old.delete().catch(() => {});
+  }
+  return ch;
+}
+async function safeBackup(guild, g, reason) {
+  try { await cloudBackup(guild, g, reason); return 'cloud'; } catch { localBackup(guild.id); return 'local'; }
+}
+async function periodicBackups() {
+  for (const guild of client.guilds.cache.values()) {
+    const g = db.guilds[guild.id]; if (!g?.settings?.cloudBackup) continue;
+    if (!Object.keys(g.users || {}).length && !Object.keys(g.npcs || {}).length) continue;
+    if (crypto.createHash('md5').update(stableJson(g)).digest('hex') === g.settings.lastBackupHash) continue;
+    await cloudBackup(guild, g, 'อัตโนมัติ').catch((e) => console.error(`สำรองขึ้นคลาวด์ไม่สำเร็จ (${guild.name}):`, e.message));
+  }
+}
+// ถ้าโฮสต์ล้างไฟล์ (เริ่มใหม่ไม่มีข้อมูลของเซิร์ฟเวอร์นี้) ให้กู้จากช่อง dnd-bot-backup อัตโนมัติ
+async function restoreIfEmpty(guild) {
+  if (db.guilds[guild.id]) return;
+  const ch = guild.channels.cache.find((c) => c.type === ChannelType.GuildText && c.name === 'dnd-bot-backup'); if (!ch) return;
+  const msgs = await ch.messages.fetch({ limit: 30 });
+  const m = [...msgs.values()].filter((x) => x.author.id === client.user.id && x.attachments.size).sort((a, b) => b.createdTimestamp - a.createdTimestamp)[0]; if (!m) return;
+  const data = JSON.parse(await (await fetch(m.attachments.first().url)).text()); if (!data?.settings) return;
+  db.guilds[guild.id] = data; G(guild.id); save(); console.log(`♻️ กู้ข้อมูลของ ${guild.name} จากช่องสำรองแล้ว`);
 }
 function diagnose(guild, g) {
   const me = guild.members.me; const s = g.settings; const issues = [];
@@ -470,6 +529,7 @@ function diagnose(guild, g) {
   if (!s.autosay.channels.length && !s.autosay.categories.length) issues.push('ℹ️ ยังไม่ได้ตั้งช่อง Auto Say (ใช้ /admin channels)');
   if (!s.storageChannel) issues.push('ℹ️ ยังไม่มีช่องเก็บรูป — บอทจะสร้างให้เองตอนมีคนอัปโหลดรูปครั้งแรก (ต้องมีสิทธิ์ Manage Channels) หรือกำหนดเองด้วย /admin storage');
   else if (!guild.channels.cache.get(s.storageChannel)) issues.push('⚠️ ช่องเก็บรูปถูกลบไปแล้ว — ใช้ /admin storage เพื่อกำหนดใหม่ (รูปเดิมจะหาย)');
+  if (s.cloudBackup && !s.backupChannel) issues.push('ℹ️ ยังไม่มีช่องสำรองข้อมูลบนคลาวด์ — บอทจะสร้าง dnd-bot-backup ให้เองเมื่อมีข้อมูลผู้เล่น (ต้องมีสิทธิ์ Manage Channels) หรือกำหนดเองด้วย /admin option:storage kind:backups');
   return issues.length ? issues.join('\n') : '✅ ไม่พบปัญหา';
 }
 
@@ -479,12 +539,68 @@ function diagnose(guild, g) {
 const COMMANDS = [];
 const ALIASES = { character: 'char', inventory: 'inv' };
 const ALIAS_REV = Object.fromEntries(Object.entries(ALIASES).map(([k, v]) => [v, k]));
+// แปลงคำสั่งแบบ subcommand ให้เป็น "คำสั่งเดียว + เมนูตัวเลือก (option)" — รายการคำสั่งใน Discord จะสั้นลงมาก
+// ผู้ใช้พิมพ์ /roll แล้วเลือกสิ่งที่ต้องการทำจากรายการ "option" ส่วนช่องอื่นเป็นช่องเสริมที่ระบุไว้ว่าใช้กับรายการไหน
+function toChoiceCommand(json) {
+  const subs = (json.options || []).filter((o) => o.type === 1 || o.type === 2);
+  if (!subs.length) return json;
+  const actions = [];
+  for (const o of subs) {
+    if (o.type === 1) actions.push({ value: o.name, label: `${o.name} — ${o.description}`, opts: o.options || [] });
+    else for (const sc of o.options || []) actions.push({ value: `${o.name}.${sc.name}`, label: `${o.name} ${sc.name} — ${sc.description}`, opts: sc.options || [] });
+  }
+  if (actions.length > 25) throw new Error(`/${json.name} มีรายการเกิน 25`);
+  const merged = new Map();
+  for (const a of actions) {
+    for (const op of a.opts) {
+      let m = merged.get(op.name);
+      if (!m) { m = { ...op, required: false, _use: [] }; merged.set(op.name, m); }
+      else {
+        if (m.type !== op.type) throw new Error(`ตัวเลือก "${op.name}" ชนิดไม่ตรงกันใน /${json.name}`);
+        if (op.autocomplete) m.autocomplete = true;
+        if (op.channel_types || m.channel_types) m.channel_types = [...new Set([...(m.channel_types || []), ...(op.channel_types || [])])];
+        if (op.choices || m.choices) { const all = new Map(); for (const c of [...(m.choices || []), ...(op.choices || [])]) all.set(c.value, c); m.choices = [...all.values()]; }
+        for (const k of ['min_value', 'max_value', 'min_length', 'max_length']) {
+          if (m[k] === undefined || op[k] === undefined) delete m[k];
+          else m[k] = k.startsWith('min') ? Math.min(m[k], op[k]) : Math.max(m[k], op[k]);
+        }
+      }
+      m._use.push(a.value);
+    }
+  }
+  const opts = [...merged.values()].map(({ _use, ...m }) => {
+    let desc = m.description;
+    if (_use.length < actions.length) {
+      const tag = ` (ใช้กับ: ${[...new Set(_use.map((v) => v.split('.').pop()))].join(', ')})`.slice(0, 60);
+      desc = desc.slice(0, 100 - tag.length) + tag;
+    }
+    return { ...m, description: desc.slice(0, 100) };
+  });
+  return {
+    ...json,
+    options: [{ type: 3, name: 'option', description: 'ตัวเลือก — เลือกสิ่งที่ต้องการทำ', required: true,
+      choices: actions.map((a) => ({ name: a.label.slice(0, 100), value: a.value })) }, ...opts],
+  };
+}
+// ทำให้ handler เดิมที่ใช้ getSubcommand()/getSubcommandGroup() ทำงานต่อได้ โดยอ่านจากตัวเลือก "option"
+function shimOptions(i) {
+  const o = i.options; const act = o.getString('option');
+  if (act) { const [a, b] = act.split('.'); o.getSubcommandGroup = () => (b ? a : null); o.getSubcommand = () => (b ?? a); }
+  for (const m of ['getString', 'getInteger', 'getNumber', 'getBoolean', 'getUser', 'getChannel', 'getRole', 'getAttachment']) {
+    const orig = o[m].bind(o);
+    o[m] = (name, required) => {
+      const v = orig(name, false);
+      if (v === null && required) throw new UErr(`รายการนี้ต้องกรอกช่อง "${name}" ด้วย (ดูช่องเสริมที่ระบุว่า "ใช้กับ" รายการที่เลือก)`);
+      return v;
+    };
+  }
+}
 async function syncCommands(guild) {
   const g = G(guild.id); const body = [];
   for (const d of COMMANDS) {
     if (d.module && !g.settings.modules[d.module]) continue;
-    body.push(d.build(g).toJSON());
-    if (g.settings.aliases && ALIASES[d.name]) body.push(d.build(g).setName(ALIASES[d.name]).toJSON());
+    body.push(toChoiceCommand(d.build(g).toJSON()));
+    if (g.settings.aliases && ALIASES[d.name]) body.push(toChoiceCommand(d.build(g).setName(ALIASES[d.name]).toJSON()));
   }
   await guild.commands.set(body);
 }
@@ -1167,7 +1283,7 @@ function panelPayload(g) {
     .setDescription('ติ๊กไว้ = เปิด · ระบบที่ปิดจะไม่แสดงในชีทตัวละคร ฟอร์มแก้ไข และคำสั่งที่เกี่ยวข้อง (ข้อมูลยังอยู่ครบ เปิดกลับมาได้)')
     .addFields(
       { name: 'ค่าพื้นฐาน', value: `❤️ HP เริ่มต้น **${rs.hp}** (+${rs.hpPerLevel}/เลเวล) · 🪙 เงินเริ่มต้น **${rs.gold}** ${rs.currency} · EXP ต่อเลเวล ×${rs.xpPerLevel}\n📊 สถิติ: ${rs.stats.join(', ')} (เริ่มที่ ${rs.base}) · โบนัส: ${rs.modMode === 'dnd' ? 'แบบ D&D' : 'ค่าตรง ๆ'} · initiative: ${rs.initStat}` },
-      { name: 'ช่องเก็บรูป', value: s.storageChannel ? `<#${s.storageChannel}>` : 'ยังไม่มี (บอทสร้างให้เองตอนอัปโหลดรูปครั้งแรก)' },
+      { name: 'ที่เก็บบนคลาวด์ (Discord — ไม่กินพื้นที่โฮสต์)', value: `🖼️ รูป: ${s.storageChannel ? `<#${s.storageChannel}>` : 'บอทสร้างให้ตอนอัปโหลดรูปครั้งแรก'}\n📦 ไฟล์สำรอง: ${s.backupChannel ? `<#${s.backupChannel}>` : 'บอทสร้างให้เมื่อมีข้อมูลผู้เล่น'}` },
     );
   const sel = (id, ph, map, desc, state) => new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(id).setPlaceholder(ph)
     .setMinValues(0).setMaxValues(Object.keys(map).length)
@@ -1248,13 +1364,16 @@ COMMANDS.push({
       .addSubcommand((s) => s.setName('permissions').setDescription('ตั้งบทบาท DM')
         .addRoleOption((o) => o.setName('dm_role').setDescription('บทบาทที่นับเป็น DM'))
         .addBooleanOption((o) => o.setName('clear').setDescription('ล้างบทบาท DM')))
-      .addSubcommand((s) => s.setName('storage').setDescription('กำหนดช่องส่วนตัวสำหรับเก็บรูปตัวละคร (ไม่ตั้ง = บอทสร้างเอง)')
+      .addSubcommand((s) => s.setName('storage').setDescription('กำหนดช่องส่วนตัวบน Discord สำหรับเก็บรูป/ไฟล์สำรอง (ไม่ตั้ง = บอทสร้างเอง)')
+        .addStringOption((o) => o.setName('kind').setDescription('ชนิดที่เก็บ').setRequired(true).addChoices({ name: 'รูปตัวละคร', value: 'images' }, { name: 'ไฟล์สำรองข้อมูล', value: 'backups' }))
         .addChannelOption((o) => o.setName('channel').setDescription('ช่องข้อความที่บอทเข้าถึงได้ และคนทั่วไปไม่ควรเห็น').addChannelTypes(ChannelType.GuildText).setRequired(true)))
+      .addSubcommand((s) => s.setName('cloudbackup').setDescription('สำรองข้อมูลขึ้นช่อง dnd-bot-backup บน Discord ทันที (ไม่กินพื้นที่โฮสต์)'))
+      .addSubcommand((s) => s.setName('cleanup').setDescription('ล้างไฟล์สำรองในเครื่องและแคชที่ไม่จำเป็น เพื่อคืนพื้นที่โฮสต์'))
       .addSubcommand((s) => s.setName('players').setDescription('ดูรายชื่อผู้เล่นและตัวละคร'))
       .addSubcommand((s) => s.setName('edit').setDescription('แก้ชีทตัวละครแทนผู้เล่น')
         .addUserOption((o) => o.setName('user').setDescription('ผู้เล่น').setRequired(true))
         .addStringOption((o) => o.setName('field').setDescription('ช่องที่จะแก้ เช่น hp, gold, STR, name, bio').setRequired(true))
-        .addStringOption((o) => o.setName('value').setDescription('ค่าใหม่ (+5/-3 ได้)').setRequired(true))
+        .addStringOption((o) => o.setName('newvalue').setDescription('ค่าใหม่ (+5/-3 ได้)').setRequired(true))
         .addStringOption((o) => o.setName('char_name').setDescription('ชื่อตัวละคร (ไม่ใส่ = ตัวที่ใช้อยู่)')))
       .addSubcommand((s) => s.setName('backup').setDescription('ดาวน์โหลดไฟล์สำรองข้อมูลของเซิร์ฟเวอร์นี้'))
       .addSubcommand((s) => s.setName('restore').setDescription('ย้อนข้อมูลจากไฟล์สำรอง (สำรองของเดิมให้อัตโนมัติก่อน)')
@@ -1283,6 +1402,7 @@ COMMANDS.push({
       const users = Object.values(g.users); const chars = users.reduce((n, u) => n + Object.keys(u.chars).length, 0);
       let size = 0; try { size = fs.statSync(DATA_FILE).size; } catch { /* ยังไม่มีไฟล์ */ }
       const up = Math.floor(process.uptime());
+      const [prjSz, nmSz, bkSz] = await Promise.all([dirSize(__dirname), dirSize(path.join(__dirname, 'node_modules')), dirSize(path.join(DATA_DIR, 'backups'))]);
       const e = new EmbedBuilder().setColor(COLOR).setTitle('📊 สถานะระบบ').addFields(
         { name: 'โมดูล', value: Object.entries(MODULES).map(([k, n]) => `${s.modules[k] ? '🟢' : '⚫'} ${n}`).join('\n') },
         { name: 'ชีทตัวละคร', value: Object.entries(FEATURES).map(([k, n]) => `${s.features[k] ? '🟢' : '⚫'} ${n}`).join('\n') },
@@ -1290,6 +1410,7 @@ COMMANDS.push({
         { name: 'ข้อมูล', value: `ผู้เล่น ${users.length} · ตัวละคร ${chars} · NPC ${Object.keys(g.npcs).length} · ไอเท็ม ${Object.keys(g.items).length} · สถานะสำเร็จรูป ${Object.keys(g.effects).length} · ช่องที่กำลังสู้ ${Object.keys(g.combats).length}` },
         { name: 'Auto Say', value: `ช่อง ${s.autosay.channels.length} · หมวดหมู่ ${s.autosay.categories.length} · ข้อความที่บันทึก ${Object.keys(g.msgMap).length}` },
         { name: 'ระบบ', value: `${s.paused ? '⏸️ **พักอยู่**' : '▶️ ทำงานปกติ'} · ping ${client.ws.ping}ms · ออนไลน์ ${Math.floor(up / 3600)}ชม. ${Math.floor((up % 3600) / 60)}น. · RAM ${Math.round(process.memoryUsage().rss / 1048576)}MB · data ${Math.round(size / 1024)}KB\nบทบาท DM: ${s.dmRole ? `<@&${s.dmRole}>` : 'ยังไม่ตั้ง (แอดมินเป็น DM)'} · ช่องเก็บรูป: ${s.storageChannel ? `<#${s.storageChannel}>` : 'ยังไม่มี'}` },
+        { name: 'พื้นที่บนโฮสต์', value: `โปรเจกต์ทั้งหมด **${mb(prjSz)} MB** (ลิมิตโฮสต์ของคุณ 256 MB)\nnode_modules ${mb(nmSz)} MB · data.json ${mb(size)} MB · สำรองในเครื่อง ${mb(bkSz)} MB\nรูปและไฟล์สำรองอยู่บน Discord ไม่กินพื้นที่โฮสต์: รูป ${s.storageChannel ? `<#${s.storageChannel}>` : '—'} · สำรอง ${s.backupChannel ? `<#${s.backupChannel}>` : '—'}` },
         { name: 'ข้อผิดพลาดล่าสุด', value: lastError ? `<t:${Math.floor(lastError.t / 1000)}:R> ${lastError.where}: ${lastError.msg}`.slice(0, 1000) : 'ไม่มี' },
       );
       return i.editReply({ embeds: [e] });
@@ -1323,8 +1444,22 @@ COMMANDS.push({
       logA(g, i, 'ตั้งบทบาท DM'); return say(`บทบาท DM: ${s.dmRole ? `<@&${s.dmRole}>` : 'ยังไม่ตั้ง (มีแต่แอดมิน)'}`);
     }
     if (sub === 'storage') {
-      const ch = i.options.getChannel('channel', true); s.storageChannel = ch.id; logA(g, i, `ตั้งช่องเก็บรูป ${ch.name}`);
-      return say(`✅ ใช้ <#${ch.id}> เก็บรูปตัวละคร (ตรวจให้แน่ใจว่าบอทมองเห็น/ส่งไฟล์ได้ และคนทั่วไปไม่เห็นช่องนี้) — รูปที่อัปโหลดไว้ก่อนหน้าในช่องเดิมจะยังอยู่ที่ช่องเดิม`);
+      const ch = i.options.getChannel('channel', true); const kind = i.options.getString('kind', true);
+      if (kind === 'images') s.storageChannel = ch.id; else s.backupChannel = ch.id;
+      logA(g, i, `ตั้งช่อง${kind === 'images' ? 'เก็บรูป' : 'สำรองข้อมูล'} ${ch.name}`);
+      return say(`✅ ใช้ <#${ch.id}> ${kind === 'images' ? 'เก็บรูปตัวละคร' : 'เก็บไฟล์สำรองข้อมูล'} (ตรวจให้แน่ใจว่าบอทมองเห็น/ส่งไฟล์ได้ และคนทั่วไปไม่เห็นช่องนี้)`);
+    }
+    if (sub === 'cloudbackup') {
+      const ch = await cloudBackup(i.guild, g, 'สั่งโดยแอดมิน');
+      return say(`📦 สำรองข้อมูลขึ้น <#${ch.id}> แล้ว (เก็บไฟล์ล่าสุด 10 ไฟล์ — ไม่กินพื้นที่โฮสต์) กู้คืนด้วย /admin option:restore แนบไฟล์นั้น`);
+    }
+    if (sub === 'cleanup') {
+      const bk = await dirSize(path.join(DATA_DIR, 'backups'));
+      fs.rmSync(path.join(DATA_DIR, 'backups'), { recursive: true, force: true });
+      try { fs.unlinkSync(`${DATA_FILE}.tmp`); } catch { /* ไม่มีไฟล์ */ }
+      const keys = Object.keys(g.msgMap); if (keys.length > 1000) for (const k of keys.slice(0, keys.length - 1000)) delete g.msgMap[k];
+      g.logs = g.logs.slice(-50); urlCache.clear(); save();
+      return say(`🧹 ล้างเรียบร้อย — คืนพื้นที่จากไฟล์สำรองในเครื่อง ${mb(bk)} MB และตัดข้อมูลบันทึกเก่าที่ไม่จำเป็น\nถ้ายังเต็ม ให้ดูส่วน "พื้นที่บนโฮสต์" ที่ /admin option:status ว่าอะไรใหญ่ที่สุด`);
     }
     if (sub === 'players') {
       const l = Object.entries(g.users).filter(([, u]) => Object.keys(u.chars).length).slice(0, 25)
@@ -1334,18 +1469,18 @@ COMMANDS.push({
     if (sub === 'edit') {
       const t = i.options.getUser('user', true); const u = g.users[t.id]; if (!u) throw new UErr('ผู้เล่นคนนี้ยังไม่มีข้อมูล');
       const cn = i.options.getString('char_name'); const c = cn ? findChar(u, cn) : activeChar(g, t.id); if (!c) throw new UErr('ไม่พบตัวละคร');
-      const msg = editEnt(g, c, i.options.getString('field', true), i.options.getString('value', true));
-      logA(g, i, `แก้ชีท ${c.name}: ${i.options.getString('field')} = ${i.options.getString('value')}`); return say(msg);
+      const msg = editEnt(g, c, i.options.getString('field', true), i.options.getString('newvalue', true));
+      logA(g, i, `แก้ชีท ${c.name}: ${i.options.getString('field')} = ${i.options.getString('newvalue')}`); return say(msg);
     }
     if (sub === 'backup') return i.editReply({ content: '📦 ไฟล์สำรองข้อมูล (รูปตัวละครเก็บอยู่ในช่องเก็บรูป ไม่ได้อยู่ในไฟล์นี้)', files: [{ attachment: Buffer.from(JSON.stringify(g, null, 1)), name: `backup-${gid}.json` }] });
     if (sub === 'restore') {
       const att = i.options.getAttachment('file', true); if (att.size > 8_000_000) throw new UErr('ไฟล์ใหญ่เกินไป');
       let data; try { data = JSON.parse(await (await fetch(att.url)).text()); } catch { throw new UErr('อ่านไฟล์ไม่ได้'); }
       if (!data || typeof data !== 'object' || !data.settings) throw new UErr('ไฟล์สำรองไม่ถูกต้อง');
-      autoBackup(gid); db.guilds[gid] = data; const ng = G(gid);
+      await safeBackup(i.guild, g, 'ก่อนย้อนข้อมูล'); db.guilds[gid] = data; const ng = G(gid);
       for (const u of Object.values(ng.users)) for (const c of Object.values(u.chars)) { c.effects ||= []; c.bio ??= ''; }
       ng.logs.push({ t: Date.now(), u: i.user.id, text: 'ย้อนข้อมูลจากไฟล์สำรอง' }); save();
-      await syncCommands(i.guild).catch(() => {}); return say('✅ ย้อนข้อมูลเรียบร้อย (ของเดิมถูกสำรองไว้ในโฟลเดอร์ backups ของบอท)');
+      await syncCommands(i.guild).catch(() => {}); return say('✅ ย้อนข้อมูลเรียบร้อย (ข้อมูลเดิมถูกสำรองไว้ให้ก่อนแล้ว)');
     }
     if (sub === 'logs') {
       const l = g.logs.slice(-15).reverse().map((x) => `<t:${Math.floor(x.t / 1000)}:R> <@${x.u}> ${x.text}`);
@@ -1359,10 +1494,10 @@ COMMANDS.push({
     }
     if (sub === 'reset') {
       if (i.options.getString('confirm', true) !== 'RESET') throw new UErr('พิมพ์คำว่า RESET (ตัวพิมพ์ใหญ่) ในช่อง confirm เพื่อยืนยัน');
-      autoBackup(gid); const sc = i.options.getString('scope', true);
+      await safeBackup(i.guild, g, 'ก่อนล้างข้อมูล'); const sc = i.options.getString('scope', true);
       if (sc === 'characters') { g.users = {}; g.combats = {}; g.msgMap = {}; } else if (sc === 'npcs') { g.npcs = {}; g.combats = {}; } else if (sc === 'items') g.items = {};
       else { g.users = {}; g.items = {}; g.npcs = {}; g.effects = {}; g.combats = {}; g.msgMap = {}; }
-      logA(g, i, `ล้างข้อมูล (${sc})`); return say('🧹 ล้างข้อมูลแล้ว (มีไฟล์สำรองก่อนล้างในโฟลเดอร์ backups)');
+      logA(g, i, `ล้างข้อมูล (${sc})`); return say('🧹 ล้างข้อมูลแล้ว (สำรองก่อนล้างไว้ให้แล้ว)');
     }
   },
 });
@@ -1410,8 +1545,10 @@ client.once('ready', async () => {
     permissions: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.SendMessagesInThreads, PermissionFlagsBits.EmbedLinks,
       PermissionFlagsBits.AttachFiles, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.ManageMessages, PermissionFlagsBits.ManageWebhooks, PermissionFlagsBits.ManageChannels],
   }));
+  for (const guild of client.guilds.cache.values()) await restoreIfEmpty(guild).catch((e) => console.error('กู้ข้อมูลไม่สำเร็จ:', e.message));
   for (const guild of client.guilds.cache.values()) await syncCommands(guild).catch((e) => console.error(`ลงทะเบียนคำสั่งใน ${guild.name} ไม่สำเร็จ:`, e.message));
   console.log('✅ ลงทะเบียนคำสั่งเรียบร้อย');
+  setTimeout(periodicBackups, 2 * 60 * 1000); setInterval(periodicBackups, 6 * 3600 * 1000);
 });
 
 client.on('guildCreate', async (guild) => {
@@ -1430,6 +1567,7 @@ client.on('interactionCreate', async (i) => {
     const def = COMMANDS.find((c) => c.name === name); if (!def) return;
     if (def.module && !g.settings.modules[def.module]) return void (await reply(i, 'ระบบนี้ถูกปิดอยู่ (แอดมินเปิดได้ที่ /admin panel)'));
     if (g.settings.paused && !['admin', 'dm'].includes(def.name)) return void (await reply(i, '⏸️ ระบบถูกพักชั่วคราวโดยแอดมิน'));
+    shimOptions(i);
     await def.run(i, g);
   } catch (e) {
     if (i.isAutocomplete?.()) return;
