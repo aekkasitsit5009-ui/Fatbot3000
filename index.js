@@ -33,6 +33,7 @@ if (!TOKEN) {
 }
 const EPH = MessageFlags.Ephemeral;
 const COLOR = 0x8b5cf6;
+const BOT_VERSION = '2.1.1';
 let lastError = null;
 
 // =============================================================================
@@ -602,7 +603,14 @@ async function syncCommands(guild) {
     body.push(toChoiceCommand(d.build(g).toJSON()));
     if (g.settings.aliases && ALIASES[d.name]) body.push(toChoiceCommand(d.build(g).setName(ALIASES[d.name]).toJSON()));
   }
-  await guild.commands.set(body);
+  try { await guild.commands.set(body); }
+  catch (e) {
+    // ถ้าลงทะเบียนแบบรวมไม่ผ่าน (เช่นมีคำสั่งหนึ่งผิดเงื่อนไขของ Discord) ให้ลงทีละคำสั่ง เพื่อให้คำสั่งที่ถูกต้องยังอัปเดตได้
+    console.error(`❌ ลงทะเบียนคำสั่งแบบรวมไม่สำเร็จ (${guild.name}):`, e.message, JSON.stringify(e.rawError?.errors ?? '').slice(0, 1000));
+    const failed = [];
+    for (const cmd of body) { try { await guild.commands.create(cmd); } catch (e2) { failed.push(`/${cmd.name}: ${e2.message}`); console.error(`   ✗ /${cmd.name}:`, e2.message); } }
+    lastError = { t: Date.now(), where: 'syncCommands', msg: failed.length ? failed.join(' | ').slice(0, 800) : e.message };
+  }
 }
 
 // ---------- /roll ----------
@@ -1409,7 +1417,7 @@ COMMANDS.push({
         { name: 'สวิตช์', value: settingsText(s) },
         { name: 'ข้อมูล', value: `ผู้เล่น ${users.length} · ตัวละคร ${chars} · NPC ${Object.keys(g.npcs).length} · ไอเท็ม ${Object.keys(g.items).length} · สถานะสำเร็จรูป ${Object.keys(g.effects).length} · ช่องที่กำลังสู้ ${Object.keys(g.combats).length}` },
         { name: 'Auto Say', value: `ช่อง ${s.autosay.channels.length} · หมวดหมู่ ${s.autosay.categories.length} · ข้อความที่บันทึก ${Object.keys(g.msgMap).length}` },
-        { name: 'ระบบ', value: `${s.paused ? '⏸️ **พักอยู่**' : '▶️ ทำงานปกติ'} · ping ${client.ws.ping}ms · ออนไลน์ ${Math.floor(up / 3600)}ชม. ${Math.floor((up % 3600) / 60)}น. · RAM ${Math.round(process.memoryUsage().rss / 1048576)}MB · data ${Math.round(size / 1024)}KB\nบทบาท DM: ${s.dmRole ? `<@&${s.dmRole}>` : 'ยังไม่ตั้ง (แอดมินเป็น DM)'} · ช่องเก็บรูป: ${s.storageChannel ? `<#${s.storageChannel}>` : 'ยังไม่มี'}` },
+        { name: 'ระบบ', value: `v${BOT_VERSION} · ${s.paused ? '⏸️ **พักอยู่**' : '▶️ ทำงานปกติ'} · ping ${client.ws.ping}ms · ออนไลน์ ${Math.floor(up / 3600)}ชม. ${Math.floor((up % 3600) / 60)}น. · RAM ${Math.round(process.memoryUsage().rss / 1048576)}MB · data ${Math.round(size / 1024)}KB\nบทบาท DM: ${s.dmRole ? `<@&${s.dmRole}>` : 'ยังไม่ตั้ง (แอดมินเป็น DM)'} · ช่องเก็บรูป: ${s.storageChannel ? `<#${s.storageChannel}>` : 'ยังไม่มี'}` },
         { name: 'พื้นที่บนโฮสต์', value: `โปรเจกต์ทั้งหมด **${mb(prjSz)} MB** (ลิมิตโฮสต์ของคุณ 256 MB)\nnode_modules ${mb(nmSz)} MB · data.json ${mb(size)} MB · สำรองในเครื่อง ${mb(bkSz)} MB\nรูปและไฟล์สำรองอยู่บน Discord ไม่กินพื้นที่โฮสต์: รูป ${s.storageChannel ? `<#${s.storageChannel}>` : '—'} · สำรอง ${s.backupChannel ? `<#${s.backupChannel}>` : '—'}` },
         { name: 'ข้อผิดพลาดล่าสุด', value: lastError ? `<t:${Math.floor(lastError.t / 1000)}:R> ${lastError.where}: ${lastError.msg}`.slice(0, 1000) : 'ไม่มี' },
       );
@@ -1539,7 +1547,7 @@ async function handleComponent(i) {
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] });
 
 client.once('ready', async () => {
-  console.log(`✅ ออนไลน์แล้ว: ${client.user.tag} (${client.guilds.cache.size} เซิร์ฟเวอร์)`);
+  console.log(`✅ Fatbot3000 v${BOT_VERSION} ออนไลน์แล้ว: ${client.user.tag} (${client.guilds.cache.size} เซิร์ฟเวอร์)`);
   console.log('ลิงก์เชิญบอท:', client.generateInvite({
     scopes: [OAuth2Scopes.Bot, OAuth2Scopes.ApplicationsCommands],
     permissions: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.SendMessagesInThreads, PermissionFlagsBits.EmbedLinks,
