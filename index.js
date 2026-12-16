@@ -33,7 +33,8 @@ if (!TOKEN) {
 }
 const EPH = MessageFlags.Ephemeral;
 const COLOR = 0x8b5cf6;
-const BOT_VERSION = '2.1.1';
+const BOT_VERSION = '2.2.1';
+const perf = { arrivals: [], lags: [] }; // วัดความเร็ว: คำสั่งถึงบอทช้าแค่ไหน / event loop หน่วงไหม
 let lastError = null;
 
 // =============================================================================
@@ -85,6 +86,11 @@ const SETTING_KEYS = {
 };
 const settingsText = (s) => Object.entries(SETTING_KEYS).map(([key, d]) => `${d.o(s)[d.k] ? '🟢' : '⚫'} ${d.label} (\`${key}\`)`).join('\n');
 
+function nextNpcNo(g) {
+  const used = new Set(Object.values(g.npcs).map((n) => n.no).filter(Boolean)); let k = 1;
+  while (used.has(k)) k += 1;
+  return k;
+}
 function G(gid) {
   const g = (db.guilds[gid] ||= {});
   const s = (g.settings ||= {});
@@ -98,6 +104,7 @@ function G(gid) {
   s.playerEdit ??= true; s.crit ??= true; s.paused ??= false; s.maxChars ??= 5; s.dmRole ??= null;
   s.statusBox ??= true; s.aliases ??= false; s.storageChannel ??= null; s.backupChannel ??= null; s.cloudBackup ??= true; s.lastBackupHash ??= '';
   g.users ||= {}; g.items ||= {}; g.combats ||= {}; g.logs ||= []; g.msgMap ||= {}; g.npcs ||= {}; g.effects ||= {};
+  for (const n of Object.values(g.npcs)) if (!n.no) n.no = nextNpcNo(g);
   return g;
 }
 const U = (g, uid) => (g.users[uid] ||= { active: null, autosay: true, macros: {}, chars: {} });
@@ -220,7 +227,7 @@ function tickEffects(ent) {
 }
 // กล่องสรุปบนสุดของข้อความ:  [ x/y HP ❤️ | สถานะ(เทิร์นที่เหลือ) | -n 🎲 | ]
 function headerOf(g, ent) {
-  const s = g.settings; if (!s.statusBox || !ent) return '';
+  const s = g.settings; if (!s.statusBox || !ent || ent.hideHeader) return '';
   const parts = [];
   if (s.features.hp) parts.push(`${ent.hp}/${ent.maxhp} HP ❤️`);
   if (s.modules.status) {
@@ -230,11 +237,26 @@ function headerOf(g, ent) {
   if (!parts.length) return '';
   return `\`[ ${parts.join(' | ')} | ]\``;
 }
-function compose(head, text, rl) {
-  const pre = head ? `${head}\n` : '';
-  let c = pre + text + rl;
-  if (c.length > 2000) c = `${pre}${text.slice(0, Math.max(0, 1999 - pre.length - rl.length))}…${rl}`;
-  return c.trim();
+// ข้อความที่มีแค่อีโมจิตัวเดียว: ไม่ใส่กล่องสรุป/รูปแบบ
+const EMOJI_ONE = /^(?:<a?:\w+:\d+>|\p{Regional_Indicator}{2}|[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})*(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})*)*)$/u;
+const isSingleEmoji = (t) => EMOJI_ONE.test(String(t).trim());
+function styleText(st, t) {
+  if (!st || !String(t).trim()) return t;
+  if (st === 'code') return '```\n' + t.replace(/```/g, "'''") + '\n```';
+  if (st === 'quote') return t.split('\n').map((x) => `> ${x}`).join('\n');
+  if (st === 'italic') return t.split('\n').map((x) => (x.trim() ? `*${x.replace(/\*/g, '')}*` : x)).join('\n');
+  return t;
+}
+function compose(head, text, rl, ent = null) {
+  const one = isSingleEmoji(text);
+  const pre = !one && head ? `${head}\n` : ''; const st = one ? '' : (ent?.style || '');
+  let raw = text;
+  for (let k = 0; k < 4; k++) {
+    const c = pre + styleText(st, raw) + rl;
+    if (c.length <= 2000) return c.trim();
+    raw = `${raw.slice(0, Math.max(0, raw.length - (c.length - 2000) - 2))}…`;
+  }
+  return (pre + raw + rl).slice(0, 2000);
 }
 
 // =============================================================================
@@ -370,12 +392,32 @@ function enqueue(key, fn) {
   queues.set(key, next);
   next.finally(() => { if (queues.get(key) === next) queues.delete(key); });
 }
+const hintAt = new Map();
+async function hintNoChar(msg) {
+  if (!msg.content?.trim() && !msg.attachments.size) return;
+  if (Date.now() - (hintAt.get(msg.author.id) || 0) < 10 * 60 * 1000) return;
+  hintAt.set(msg.author.id, Date.now());
+  const m = await msg.channel.send({ content: `<@${msg.author.id}> ช่องนี้ใช้ระบบพูดแทนตัวละคร แต่คุณยังไม่มีตัวละคร — พิมพ์ \`/character\` เลือก option \`create\` เพื่อสร้าง (พิมพ์ \`#\` นำหน้าข้อความ = คุยนอกบท)`, allowedMentions: { users: [msg.author.id] } }).catch(() => null);
+  if (m) setTimeout(() => m.delete().catch(() => {}), 20000);
+}
+async function hintNoNpc(msg, no) {
+  const m = await msg.channel.send({ content: `<@${msg.author.id}> ไม่พบ NPC หมายเลข ${no} — ดูรายการและหมายเลขได้ที่ /npc (option: list)`, allowedMentions: { users: [msg.author.id] } }).catch(() => null);
+  if (m) setTimeout(() => m.delete().catch(() => {}), 12000);
+}
 async function handleAutosay(msg, g) {
   const s = g.settings;
-  const u = U(g, msg.author.id); const char = activeChar(g, msg.author.id);
-  if (!char || u.autosay === false) return;
-  const text = msg.content || '';
-  if (/^\s*-?#/.test(text)) return;                         // ขึ้นต้นด้วย # หรือ -# = คุยนอกบท
+  const u = U(g, msg.author.id);
+  const text0 = msg.content || '';
+  if (/^\s*(?:-?#|d)/i.test(text0)) return;                 // ขึ้นต้นด้วย #, -# หรือ d = ไม่แทนที่ (คุยนอกบท / ใช้บอททอยเต๋าอื่น)
+  let speaker = activeChar(g, msg.author.id); let text = text0;
+  // DM พิมพ์ npc<เลข> นำหน้า = ให้ NPC ตัวนั้นพูด (ตัดส่วนนำหน้าออก แล้วทำงานแบบ Auto Say ตามปกติ)
+  const nm = text0.match(/^\s*npc\s*(\d{1,3})(?:\s*[:：]\s*|\s+|$)([\s\S]*)$/i);
+  if (nm && isDM(msg.member, g)) {
+    const npc = Object.values(g.npcs).find((n) => n.no === +nm[1]);
+    if (!npc) { await hintNoNpc(msg, +nm[1]); return; }
+    npc.effects ||= []; speaker = npc; text = nm[2];
+  } else if (u.autosay === false) return;
+  if (!speaker) { await hintNoChar(msg); return; }           // ยังไม่มีตัวละคร: บอกวิธีสร้าง ไม่ปล่อยให้เงียบ
   if (!text.trim() && msg.attachments.size === 0) return;
   const perms = msg.channel.permissionsFor(msg.guild.members.me);
   if (!perms?.has([PermissionFlagsBits.ManageMessages, PermissionFlagsBits.ManageWebhooks])) return;
@@ -394,14 +436,15 @@ async function handleAutosay(msg, g) {
     const tag = refUserId ? `<@${refUserId}>` : null;
     if (tag || refName) {
       const label = tag && refName && s.reply.both ? `${refName} · ${tag}` : (tag || refName);
-      replyLine = `\n-# (↪ ตอบถึง ${label})`;
+      const url = `https://discord.com/channels/${msg.guildId}/${msg.reference.channelId || msg.channelId}/${msg.reference.messageId}`;
+      replyLine = `\n-# (↪ ตอบถึง ${label} · [กดดูข้อความ](<${url}>))`;
       if (tag && s.reply.ping) allowedUsers.add(refUserId);
     }
   }
-  const content = compose(headerOf(g, char), text, replyLine);
+  const content = compose(headerOf(g, speaker), text, replyLine, speaker);
   const files = [...msg.attachments.values()].map((a) => ({ attachment: a.url, name: a.name }));
-  const sent = await sendAs(msg.channel, char, msg.author, { content: content || undefined, files, allowedMentions: { parse: [], users: [...allowedUsers] } });
-  rememberMsg(g, sent.id, msg.author.id, char, replyLine);
+  const sent = await sendAs(msg.channel, speaker, msg.author, { content: content || undefined, files, allowedMentions: { parse: [], users: [...allowedUsers] } });
+  rememberMsg(g, sent.id, msg.author.id, speaker, replyLine);
   await msg.delete().catch(() => {});
 }
 
@@ -526,6 +569,9 @@ function diagnose(guild, g) {
   for (const c of [...targets.values()].slice(0, 40)) {
     const p = c.permissionsFor(me); const miss = need.filter(([f]) => !p?.has(f)).map((x) => x[1]);
     if (miss.length) issues.push(`⚠️ <#${c.id}> ขาดสิทธิ์: ${miss.join(', ')}`);
+    const ev = c.permissionsFor(guild.roles.everyone);
+    const evMiss = [[PermissionFlagsBits.UseApplicationCommands, 'ใช้คำสั่ง /'], [PermissionFlagsBits.SendMessages, 'ส่งข้อความ'], [PermissionFlagsBits.ViewChannel, 'ดูช่อง']].filter(([f]) => !ev?.has(f)).map((x) => x[1]);
+    if (evMiss.length) issues.push(`ℹ️ <#${c.id}>: @everyone ไม่มีสิทธิ์ ${evMiss.join(', ')} — ถ้าไม่มีบทบาทผู้เล่นที่ให้สิทธิ์นี้ ผู้เล่นทั่วไปจะใช้บอทในช่องนี้ไม่ได้ (แอดมินใช้ได้เพราะข้ามข้อจำกัดของช่อง)`);
   }
   if (!s.autosay.channels.length && !s.autosay.categories.length) issues.push('ℹ️ ยังไม่ได้ตั้งช่อง Auto Say (ใช้ /admin channels)');
   if (!s.storageChannel) issues.push('ℹ️ ยังไม่มีช่องเก็บรูป — บอทจะสร้างให้เองตอนมีคนอัปโหลดรูปครั้งแรก (ต้องมีสิทธิ์ Manage Channels) หรือกำหนดเองด้วย /admin storage');
@@ -584,6 +630,18 @@ function toChoiceCommand(json) {
   };
 }
 // ทำให้ handler เดิมที่ใช้ getSubcommand()/getSubcommandGroup() ทำงานต่อได้ โดยอ่านจากตัวเลือก "option"
+// กันคำสั่งหลุด "ไม่ตอบสนอง": ถ้าคำสั่งใช้เวลาเกิน ~2.2 วินาที บอทจะกดรับไว้ก่อน (ตอบแบบเห็นคนเดียว) แล้วค่อยส่งผลตามมา
+function ackGuard(i, ms = 2200) {
+  const timer = setTimeout(() => { if (!i.deferred && !i.replied) i.deferReply({ flags: EPH }).catch(() => {}); }, ms);
+  const origReply = i.reply.bind(i); const origDefer = i.deferReply.bind(i);
+  i.reply = (opts) => {
+    clearTimeout(timer);
+    if (i.deferred && !i.replied) { const o = typeof opts === 'string' ? { content: opts } : { ...opts }; delete o.flags; delete o.ephemeral; return i.editReply(o); }
+    return origReply(opts);
+  };
+  i.deferReply = (opts) => { clearTimeout(timer); if (i.deferred || i.replied) return Promise.resolve(); return origDefer(opts); };
+  return { clear: () => clearTimeout(timer) };
+}
 function shimOptions(i) {
   const o = i.options; const act = o.getString('option');
   if (act) { const [a, b] = act.split('.'); o.getSubcommandGroup = () => (b ? a : null); o.getSubcommand = () => (b ?? a); }
@@ -613,68 +671,91 @@ async function syncCommands(guild) {
   }
 }
 
-// ---------- /roll ----------
+// ---------- /roll (แผงเมนูที่เห็นคนเดียว: ทอยตามสูตร / มาโคร / เช็คสถิติ) ----------
+const MODE_LABEL = { normal: 'ปกติ', adv: 'ได้เปรียบ', dis: 'เสียเปรียบ' };
+const textRow = (id, label, style, val, req = true) => {
+  const t = new TextInputBuilder().setCustomId(id).setLabel(label.slice(0, 45)).setStyle(style).setRequired(req);
+  if (val !== undefined && val !== null && String(val) !== '') t.setValue(String(val).slice(0, 4000));
+  return new ActionRowBuilder().addComponents(t);
+};
+function rollPanel(g, uid, mode = 'normal') {
+  const u = U(g, uid); const char = activeChar(g, uid); const F = g.settings.features; const rs = g.settings.ruleset;
+  const e = new EmbedBuilder().setColor(COLOR).setTitle('🎲 แผงทอยเต๋า').setDescription([
+    `โหมด: **${MODE_LABEL[mode]}** (มีผลกับสูตรที่มี d20) · ตัวละคร: ${char ? `**${char.name}**` : 'ยังไม่มี'}`,
+    '• **ทอยตามสูตร** — กรอกสูตร เช่น `2d6+3`, `1d20+STR`, `4d6kh3`',
+    '• **มาโคร** — เลือกจากรายการเพื่อทอยทันที หรือสร้าง/ลบมาโครของคุณ',
+    F.stats ? '• **เช็ค / เซฟ** — เลือกสถิติเพื่อทอย d20 + โบนัส' : null,
+    '_แผงนี้เห็นคนเดียว แต่ผลการทอยจะโพสต์ในแชทให้ทุกคนเห็น_',
+  ].filter(Boolean).join('\n'));
+  const rows = [];
+  rows.push(new ActionRowBuilder().addComponents(...['normal', 'adv', 'dis'].map((m) => new ButtonBuilder().setCustomId(`rl:mode:${m}`).setLabel(MODE_LABEL[m]).setStyle(m === mode ? ButtonStyle.Success : ButtonStyle.Secondary))));
+  rows.push(new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`rl:formula:${mode}`).setLabel('ทอยตามสูตร').setEmoji('🎲').setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId('rl:macroadd').setLabel('สร้างมาโคร').setEmoji('➕').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('rl:macrodel').setLabel('ลบมาโคร').setEmoji('🗑️').setStyle(ButtonStyle.Secondary).setDisabled(!Object.keys(u.macros).length)));
+  const macros = Object.values(u.macros).slice(0, 25);
+  if (macros.length) rows.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`rl:macro:${mode}`).setPlaceholder('📜 เลือกมาโครเพื่อทอย')
+    .addOptions(macros.map((m) => ({ label: m.name.slice(0, 100), value: ikey(m.name).slice(0, 100), description: m.formula.slice(0, 100) })))));
+  if (F.stats && char) {
+    const opts = rs.stats.map((k) => ({ label: k, value: k, description: `ค่า ${statVal(g, char, k)} (${fmtMod(modOf(g, statVal(g, char, k)))})` }));
+    rows.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`rl:check:${mode}`).setPlaceholder('🎯 เช็คสถิติ (d20 + โบนัส)').addOptions(opts)));
+    rows.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`rl:save:${mode}`).setPlaceholder('🛡️ Saving Throw (d20 + โบนัส)').addOptions(opts)));
+  }
+  return { embeds: [e], components: rows };
+}
+async function rollPost(i, g, char, title, formula, mode) {
+  const r = rollFx(g, char, applyMode(formula, mode));
+  const who = i.member?.displayName ?? i.user.username;
+  const e = new EmbedBuilder().setColor(COLOR).setTitle(title).setDescription(`${r.text} = **${r.total}**`).setFooter({ text: char ? `${char.name} · ${who}` : who });
+  await i.deferUpdate();
+  try { await i.channel.send({ embeds: [e] }); } catch { await i.followUp({ embeds: [e] }); }
+}
+async function rollComponent(i, g, a, b) {
+  const uid = i.user.id; const u = U(g, uid); const char = activeChar(g, uid); const mode = b === 'adv' || b === 'dis' ? b : 'normal';
+  const S = TextInputStyle.Short;
+  if (i.isButton()) {
+    if (a === 'mode') return i.update(rollPanel(g, uid, mode));
+    if (a === 'formula') return i.showModal(new ModalBuilder().setCustomId(`rm:formula:${mode}`).setTitle(`ทอยตามสูตร (${MODE_LABEL[mode]})`).addComponents(textRow('formula', 'สูตร เช่น 2d6+3, 1d20+STR, 4d6kh3', S, '1d20')));
+    if (a === 'macroadd') {
+      if (Object.keys(u.macros).length >= 25) throw new UErr('มาโครได้สูงสุด 25 อัน — ลบอันเก่าก่อน');
+      return i.showModal(new ModalBuilder().setCustomId('rm:macroadd').setTitle('สร้างมาโคร').addComponents(textRow('name', 'ชื่อมาโคร เช่น ฟันดาบ', S, ''), textRow('formula', 'สูตร เช่น 1d20+STR+PROF', S, '')));
+    }
+    if (a === 'macrodel') {
+      const l = Object.values(u.macros).slice(0, 25); if (!l.length) throw new UErr('ยังไม่มีมาโคร');
+      return i.reply({ content: '🗑️ เลือกมาโครที่จะลบ', flags: EPH, components: [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId('rl:delsel').setPlaceholder('เลือกมาโคร')
+        .addOptions(l.map((m) => ({ label: m.name.slice(0, 100), value: ikey(m.name).slice(0, 100), description: m.formula.slice(0, 100) }))))] });
+    }
+    return undefined;
+  }
+  if (i.isStringSelectMenu()) {
+    const v = i.values[0];
+    if (a === 'delsel') { const m = u.macros[v]; delete u.macros[v]; save(); return i.update({ content: `🗑️ ลบมาโคร **${m?.name || v}** แล้ว (เปิด /roll ใหม่เพื่อรีเฟรชแผง)`, components: [] }); }
+    if (a === 'macro') { const m = u.macros[v]; if (!m) throw new UErr('ไม่พบมาโครนี้'); return rollPost(i, g, char, `📜 ${m.name}`, m.formula, mode); }
+    if (a === 'check' || a === 'save') {
+      if (!char) throw new UErr('ยังไม่มีตัวละคร ใช้ /character (option: create) ก่อน');
+      const key = statKey(g, v); if (!key) throw new UErr('ไม่พบสถิตินี้');
+      return rollPost(i, g, char, a === 'check' ? `🎯 เช็ค ${key}` : `🛡️ Saving Throw ${key}`, `1d20+${key}`, mode);
+    }
+  }
+  return undefined;
+}
+async function rollModal(i, g, a, b) {
+  const uid = i.user.id; const u = U(g, uid); const char = activeChar(g, uid);
+  if (a === 'formula') return rollPost(i, g, char, '🎲 ทอยเต๋า', i.fields.getTextInputValue('formula'), b === 'adv' || b === 'dis' ? b : 'normal');
+  if (a === 'macroadd') {
+    const name = i.fields.getTextInputValue('name').trim().slice(0, 30); const formula = i.fields.getTextInputValue('formula').replace(/\s+/g, '');
+    if (!name) throw new UErr('ใส่ชื่อมาโคร');
+    evalFormula(formula, { g, char: char || { stats: {}, level: 1 } });
+    if (!u.macros[ikey(name)] && Object.keys(u.macros).length >= 25) throw new UErr('มาโครได้สูงสุด 25 อัน');
+    u.macros[ikey(name)] = { name, formula }; save();
+    return i.isFromMessage() ? i.update(rollPanel(g, uid)) : i.reply({ ...rollPanel(g, uid), flags: EPH });
+  }
+  return undefined;
+}
 COMMANDS.push({
   name: 'roll', module: 'roll',
-  build(g) {
-    const b = new SlashCommandBuilder().setName('roll').setDescription('ทอยเต๋า')
-      .addSubcommand((s) => s.setName('formula').setDescription('ทอยตามสูตร เช่น 2d6+3, 1d20+STR, 4d6kh3')
-        .addStringOption((o) => o.setName('formula').setDescription('สูตรทอย').setRequired(true)).addStringOption(modeOpt));
-    if (g.settings.features.stats) {
-      b.addSubcommand((s) => s.setName('check').setDescription('ทอยเช็คสถิติ (d20 + โบนัสสถิติ)')
-        .addStringOption(statOpt).addStringOption(modeOpt)
-        .addBooleanOption((o) => o.setName('proficient').setDescription('บวกโบนัสความชำนาญ'))
-        .addIntegerOption((o) => o.setName('bonus').setDescription('โบนัสเพิ่มเติม')))
-        .addSubcommand((s) => s.setName('save').setDescription('ทอย saving throw')
-          .addStringOption(statOpt).addStringOption(modeOpt)
-          .addBooleanOption((o) => o.setName('proficient').setDescription('บวกโบนัสความชำนาญ'))
-          .addIntegerOption((o) => o.setName('bonus').setDescription('โบนัสเพิ่มเติม')));
-    }
-    b.addSubcommandGroup((gr) => gr.setName('macro').setDescription('มาโครสูตรทอยของคุณ')
-      .addSubcommand((s) => s.setName('add').setDescription('บันทึกมาโคร')
-        .addStringOption((o) => o.setName('name').setDescription('ชื่อมาโคร เช่น ฟันดาบ').setRequired(true))
-        .addStringOption((o) => o.setName('formula').setDescription('สูตร เช่น 1d20+STR+PROF').setRequired(true)))
-      .addSubcommand((s) => s.setName('run').setDescription('ทอยด้วยมาโคร')
-        .addStringOption((o) => o.setName('macro').setDescription('ชื่อมาโคร').setRequired(true).setAutocomplete(true)).addStringOption(modeOpt))
-      .addSubcommand((s) => s.setName('list').setDescription('ดูมาโครทั้งหมดของคุณ'))
-      .addSubcommand((s) => s.setName('remove').setDescription('ลบมาโคร')
-        .addStringOption((o) => o.setName('macro').setDescription('ชื่อมาโคร').setRequired(true).setAutocomplete(true))));
-    return b;
-  },
-  async run(i, g) {
-    const grp = i.options.getSubcommandGroup(false); const sub = i.options.getSubcommand();
-    const u = U(g, i.user.id); const char = activeChar(g, i.user.id);
-    const who = i.member?.displayName ?? i.user.username;
-    const out = (title, formula, mode) => {
-      const r = rollFx(g, char, applyMode(formula, mode));
-      const e = new EmbedBuilder().setColor(COLOR).setTitle(title).setDescription(`${r.text} = **${r.total}**`).setFooter({ text: char ? char.name : who });
-      return i.reply({ embeds: [e] });
-    };
-    if (grp === 'macro') {
-      if (sub === 'add') {
-        const name = i.options.getString('name', true).trim().slice(0, 30); const formula = i.options.getString('formula', true).replace(/\s+/g, '');
-        evalFormula(formula, { g, char: char || { stats: {}, level: 1 } });
-        if (!u.macros[ikey(name)] && Object.keys(u.macros).length >= 25) throw new UErr('มาโครได้สูงสุด 25 อัน');
-        u.macros[ikey(name)] = { name, formula }; save();
-        return reply(i, `✅ บันทึกมาโคร **${name}** = \`${formula}\``);
-      }
-      if (sub === 'list') {
-        const l = Object.values(u.macros);
-        return reply(i, l.length ? l.map((m) => `• **${m.name}** — \`${m.formula}\``).join('\n') : 'ยังไม่มีมาโคร (เพิ่มด้วย /roll macro add)');
-      }
-      const m = u.macros[ikey(i.options.getString('macro', true))];
-      if (!m) throw new UErr('ไม่พบมาโครนี้');
-      if (sub === 'remove') { delete u.macros[ikey(m.name)]; save(); return reply(i, `🗑️ ลบมาโคร **${m.name}** แล้ว`); }
-      return out(`📜 ${m.name}`, m.formula, i.options.getString('mode'));
-    }
-    if (sub === 'formula') return out('🎲 ทอยเต๋า', i.options.getString('formula', true), i.options.getString('mode'));
-    if (!char) throw new UErr('ยังไม่มีตัวละคร ใช้ /character create ก่อน');
-    const key = statKey(g, i.options.getString('stat', true));
-    if (!key) throw new UErr(`ไม่มีสถิตินี้ (สถิติที่มี: ${g.settings.ruleset.stats.join(', ')})`);
-    const bonus = i.options.getInteger('bonus') || 0;
-    const f = `1d20+${key}${i.options.getBoolean('proficient') ? '+PROF' : ''}${bonus ? (bonus > 0 ? '+' : '') + bonus : ''}`;
-    return out(sub === 'check' ? `🎯 เช็ค ${key}` : `🛡️ Saving Throw ${key}`, f, i.options.getString('mode'));
-  },
+  build() { return new SlashCommandBuilder().setName('roll').setDescription('เปิดแผงทอยเต๋า: ทอยตามสูตร / มาโคร / เช็คสถิติ (เห็นคนเดียว)'); },
+  async run(i, g) { return i.reply({ ...rollPanel(g, i.user.id), flags: EPH }); },
 });
 
 // ---------- /character ----------
@@ -685,6 +766,8 @@ function editPanel(g, kind, ent) {
   if (F.hp) opts.push({ label: 'HP', value: 'hp', description: 'เลือดปัจจุบันและเลือดสูงสุด' });
   if (F.stats) opts.push({ label: 'ค่าสถานะ', value: 'stats', description: rs.stats.join(', ').slice(0, 90) });
   if (kind === 'c' && (F.money || F.level)) opts.push({ label: [F.money && 'เงิน', F.level && 'เลเวล/EXP'].filter(Boolean).join(' / '), value: 'wallet', description: 'ปรับเงิน เลเวล และ EXP' });
+  opts.push({ label: 'รูปแบบข้อความ', value: 'style', description: 'ปกติ / บล็อคโค้ด / อ้างอิง / ตัวเอียง (ตอนพูดผ่าน Auto Say/Say)' });
+  opts.push({ label: ent.hideHeader ? 'เปิดกล่องสรุป HP/สถานะ' : 'ปิดกล่องสรุป HP/สถานะ', value: 'header', description: 'ซ่อน/แสดงกล่อง [ HP | สถานะ | 🎲 ] บนข้อความที่พูด' });
   opts.push({ label: 'ข้อมูลอื่น ๆ', value: 'fields', description: 'ช่องที่ตั้งเอง เช่น อาชีพ เผ่า อายุ' });
   const menu = new StringSelectMenuBuilder().setCustomId(`ee:${kind}:${ent.id}`).setPlaceholder('เลือกหมวดที่ต้องการแก้').addOptions(opts);
   const e = new EmbedBuilder().setColor(kind === 'c' ? COLOR : 0xf59e0b).setTitle(`✏️ แก้ไข: ${ent.name}`)
@@ -719,6 +802,15 @@ function resolveEnt(i, g, kind, id) {
 async function editSelect(i, g, kind, id) {
   const ent = resolveEnt(i, g, kind, id); const cat = i.values[0];
   if (kind === 'c' && !g.settings.playerEdit && !isDM(i.member, g)) throw new UErr('เซิร์ฟเวอร์นี้ให้ DM เป็นผู้แก้ชีทเท่านั้น');
+  if (cat === 'header') { ent.hideHeader = !ent.hideHeader; save(); return i.reply({ content: ent.hideHeader ? `🙈 ปิดกล่องสรุป HP/สถานะบนข้อความของ **${ent.name}** แล้ว` : `👁️ เปิดกล่องสรุป HP/สถานะบนข้อความของ **${ent.name}** แล้ว`, flags: EPH }); }
+  if (cat === 'style') {
+    const menu = new StringSelectMenuBuilder().setCustomId(`es:${kind}:${ent.id}`).setPlaceholder('เลือกรูปแบบข้อความ').addOptions([
+      { label: 'ปกติ', value: 'normal', description: 'ข้อความธรรมดา', default: !ent.style },
+      { label: 'บล็อคโค้ด', value: 'code', description: 'ใส่ข้อความในกล่องโค้ด (เหมาะกับ NPC บางตัว)', default: ent.style === 'code' },
+      { label: 'อ้างอิง', value: 'quote', description: 'ขึ้นต้นบรรทัดด้วย > แบบคำพูด', default: ent.style === 'quote' },
+      { label: 'ตัวเอียง', value: 'italic', description: 'ข้อความตัวเอียง', default: ent.style === 'italic' }]);
+    return i.reply({ content: `🎨 รูปแบบข้อความของ **${ent.name}**`, components: [new ActionRowBuilder().addComponents(menu)], flags: EPH });
+  }
   if (cat === 'image') return i.reply({ content: kind === 'c' ? '🖼️ เปลี่ยนรูปด้วยคำสั่ง `/character image` แล้วกดแนบรูปจากเครื่อง (รองรับมือถือ/แท็บเล็ต)' : `🖼️ เปลี่ยนรูปด้วย \`/npc edit npc:${ent.name}\` แล้วกดแนบรูปในช่อง image`, flags: EPH });
   const modal = buildModal(g, kind, cat, ent); if (!modal) throw new UErr('ไม่รู้จักหมวดนี้');
   return i.showModal(modal);
@@ -747,6 +839,11 @@ async function editModal(i, g, kind, cat, id) {
   return i.reply({ content: '✅ บันทึกแล้ว', embeds: [await entEmbed(g, ent, kind)], flags: EPH });
 }
 
+async function styleSelect(i, g, kind, id) {
+  const ent = resolveEnt(i, g, kind, id); const v = i.values[0];
+  ent.style = v === 'normal' ? '' : v; save();
+  return i.update({ content: `✅ ตั้งรูปแบบข้อความของ **${ent.name}** เป็น ${{ normal: 'ปกติ', code: 'บล็อคโค้ด', quote: 'อ้างอิง', italic: 'ตัวเอียง' }[v]} แล้ว`, components: [] });
+}
 COMMANDS.push({
   name: 'character', module: 'character',
   build(g) {
@@ -932,11 +1029,103 @@ COMMANDS.push({
 });
 
 // ---------- /combat ----------
+const atkCfg = (g, e) => { const ent = entOfE(g, e); if (!ent) return {}; ent.atk ||= {}; return ent.atk; };
+const parseMode = (t) => (/adv|ได้เปรียบ/i.test(t || '') ? 'adv' : /dis|เสียเปรียบ/i.test(t || '') ? 'dis' : 'normal');
+function performAttack(g, cb, atk, tgt, o = {}) {
+  const rs = g.settings.ruleset; const char = atk.kind === 'enemy' ? null : entOfE(g, atk);
+  if (entryHp(g, atk) <= 0) throw new UErr('ผู้โจมตีล้มอยู่ โจมตีไม่ได้');
+  const mode = o.mode; let bonus = o.bonus || 0; let label = ''; const fxNote = [];
+  if (char && g.settings.features.stats) {
+    const k = statKey(g, o.stat || rs.stats[0]);
+    if (k) { bonus += modOf(g, statVal(g, char, k)); label = k; }
+  }
+  if (char && o.proficient) bonus += profBonus(char.level ?? 1);
+  if (char && g.settings.modules.status) { const m = effMod(char); if (m) { bonus += m; fxNote.push(`เอฟเฟกต์ ${fmtMod(m)} 🎲`); } }
+  const rolls = [rnd(20)]; if (mode === 'adv' || mode === 'dis') rolls.push(rnd(20));
+  const nat = mode === 'adv' ? Math.max(...rolls) : mode === 'dis' ? Math.min(...rolls) : rolls[0];
+  const total = nat + bonus; const ac = entryAc(g, tgt); const hit = nat === 20 || (nat !== 1 && total >= ac);
+  let desc = `🎲 d20 [${rolls.join(', ')}]${rolls.length > 1 ? ` → ${nat}` : ''}${bonus ? ` ${fmtMod(bonus)}` : ''}${fxNote.length ? ` (${fxNote.join(', ')})` : ''} = **${total}** vs AC ${ac}\n`;
+  if (hit) {
+    const f = String(o.damage || '1d6').replace(/\s+/g, '');
+    const r = evalFormula(f, { g, char }); let dmg = r.total; let txt = r.text;
+    const crit = nat === 20 && g.settings.crit;
+    if (crit) { const r2 = evalFormula(f, { g, char }); dmg += r2.total; txt += ` + ${r2.text}`; }
+    dmg = Math.max(0, dmg); applyDamage(g, tgt, dmg);
+    const left = entryHp(g, tgt);
+    desc += `${crit ? '💥 **คริติคอล!** ' : '✅ โดน! '}ดาเมจ ${txt} = **${dmg}**\n${tgt.name}: HP ${left}/${entryMax(g, tgt)}${left <= 0 ? ' 💀 ล้มแล้ว' : ''}`;
+  } else desc += nat === 1 ? '💨 พลาดอย่างเลวร้าย (nat 1)' : '❌ พลาด';
+  return new EmbedBuilder().setColor(hit ? 0xef4444 : 0x6b7280).setTitle(`⚔️ ${atk.name} โจมตี ${tgt.name}${label ? ` (${label})` : ''}`).setDescription(desc);
+}
+function advanceTurn(g, cb) {
+  if (!cb.order.some((e) => entryHp(g, e) > 0)) throw new UErr('ไม่มีใครเหลือให้สู้แล้ว (DM ใช้ /combat option: end)');
+  const cur = cb.order.find((e) => e.id === cb.cur); const notes = [];
+  if (cur && g.settings.modules.status) {
+    const ent = entOfE(g, cur);
+    if (ent?.effects?.length) { const gone = tickEffects(ent); if (gone.length) notes.push(`✨ ${cur.name}: ${gone.join(', ')} หมดผลแล้ว`); }
+  }
+  let idx = cur ? cb.order.indexOf(cur) : -1;
+  for (let k = 0; k < cb.order.length; k++) {
+    const prev = idx; idx = (idx + 1) % cb.order.length;
+    if (prev !== -1 && idx <= prev) cb.round++;
+    if (entryHp(g, cb.order[idx]) > 0) break;
+  }
+  const now = cb.order[idx]; cb.cur = now.id; save();
+  return { now, note: notes.length ? `\n${notes.join('\n')}` : '' };
+}
+// ข้อความเทิร์น: มีเมนูเลือกเป้าหมายเพื่อโจมตี + ปุ่ม จบเทิร์น / ตั้งค่าโจมตี / กระดาน (กดได้เฉพาะเจ้าของเทิร์นหรือ DM)
+function turnPayload(g, cb, e, note = '') {
+  const cfg = atkCfg(g, e); const rs = g.settings.ruleset; const rows = [];
+  const targets = cb.order.filter((x) => x.id !== e.id && entryHp(g, x) > 0).slice(0, 25);
+  if (targets.length) rows.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`cb:atk:${e.id}`).setPlaceholder('⚔️ โจมตี — เลือกเป้าหมาย')
+    .addOptions(targets.map((x) => ({ label: x.name.slice(0, 100), value: x.id, description: `HP ${entryHp(g, x)}/${entryMax(g, x)} · AC ${entryAc(g, x)}` })))));
+  rows.push(new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`cb:end:${e.id}`).setLabel('จบเทิร์น').setEmoji('⏭️').setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId(`cb:cfg:${e.id}`).setLabel('ตั้งค่าโจมตี').setEmoji('⚙️').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId(`cb:board:${e.id}`).setLabel('กระดาน').setEmoji('📋').setStyle(ButtonStyle.Secondary)));
+  return {
+    content: `🔔 รอบ ${cb.round} — เทิร์นของ **${e.name}**${e.kind === 'pc' ? ` (<@${e.userId}>)` : ''}${note}\n-# โจมตีด้วย ${g.settings.features.stats ? (cfg.stat || rs.stats[0]) : 'ไม่ใช้สถิติ'} · ดาเมจ ${cfg.damage || '1d6'} · โหมด ${MODE_LABEL[cfg.mode || 'normal']} (ปรับที่ปุ่ม ⚙️)`,
+    embeds: [boardEmbed(g, cb)], components: rows,
+  };
+}
+async function combatComponent(i, g, a, b) {
+  const cb = g.combats[i.channelId]; if (!cb) throw new UErr('การต่อสู้นี้จบไปแล้ว');
+  const e = cb.order.find((x) => x.id === b); if (!e) throw new UErr('ไม่พบผู้เข้าร่วมคนนี้แล้ว');
+  if (a === 'board') return i.reply({ embeds: [boardEmbed(g, cb)], flags: EPH });
+  if (cb.cur !== e.id) throw new UErr('เทิร์นนี้จบไปแล้ว — ใช้ปุ่มจากข้อความเทิร์นล่าสุด');
+  if (!(e.kind === 'pc' && e.userId === i.user.id) && !isDM(i.member, g)) throw new UErr('ยังไม่ถึงเทิร์นของคุณ (ปุ่มนี้ใช้ได้เฉพาะเจ้าของเทิร์นหรือ DM)');
+  const cfg = atkCfg(g, e); const rs = g.settings.ruleset;
+  if (i.isModalSubmit()) {
+    if (a !== 'cfgm') return undefined;
+    if (g.settings.features.stats) { const k = statKey(g, i.fields.getTextInputValue('stat')); if (!k) throw new UErr(`ไม่มีสถิตินี้ (มี: ${rs.stats.join(', ')})`); cfg.stat = k; }
+    const dmg = i.fields.getTextInputValue('damage').replace(/\s+/g, '') || '1d6';
+    evalFormula(dmg, { g, char: e.kind === 'enemy' ? null : entOfE(g, e) || null });
+    cfg.damage = dmg; cfg.mode = parseMode(i.fields.getTextInputValue('mode')); save();
+    return i.reply({ content: `✅ บันทึกการตั้งค่าโจมตีของ **${e.name}** แล้ว (${cfg.stat || '-'} · ${cfg.damage} · ${MODE_LABEL[cfg.mode]})`, flags: EPH });
+  }
+  if (a === 'cfg') {
+    const S = TextInputStyle.Short; const m = new ModalBuilder().setCustomId(`cb:cfgm:${e.id}`).setTitle(`ตั้งค่าโจมตีของ ${e.name}`.slice(0, 45));
+    if (g.settings.features.stats) m.addComponents(textRow('stat', `สถิติที่ใช้โจมตี (${rs.stats.join('/')})`, S, cfg.stat || rs.stats[0]));
+    m.addComponents(textRow('damage', 'สูตรดาเมจ เช่น 1d8+STR', S, cfg.damage || '1d6'), textRow('mode', 'โหมด: ปกติ / adv / dis', S, cfg.mode || 'ปกติ', false));
+    return i.showModal(m);
+  }
+  if (a === 'end') {
+    const { now, note } = advanceTurn(g, cb);
+    await i.update({ components: [] });
+    return i.followUp(turnPayload(g, cb, now, note));
+  }
+  if (a === 'atk') {
+    const tgt = cb.order.find((x) => x.id === i.values[0]); if (!tgt) throw new UErr('ไม่พบเป้าหมายนี้แล้ว');
+    const embed = performAttack(g, cb, e, tgt, { stat: cfg.stat, damage: cfg.damage, mode: cfg.mode }); save();
+    await i.update(turnPayload(g, cb, e));
+    return i.followUp({ embeds: [embed] });
+  }
+  return undefined;
+}
 COMMANDS.push({
   name: 'combat', module: 'combat',
   build(g) {
     const atk = (s) => {
-      s.setName('attack').setDescription('โจมตีเป้าหมาย')
+      s.setName('attack').setDescription('โจมตีเป้าหมาย (หรือใช้เมนู/ปุ่มบนข้อความเทิร์นที่ง่ายกว่า)')
         .addStringOption((o) => o.setName('target').setDescription('ชื่อเป้าหมาย').setRequired(true).setAutocomplete(true));
       if (g.settings.features.stats) s.addStringOption((o) => o.setName('stat').setDescription('สถิติที่ใช้โจมตี (ค่าเริ่มต้น: สถิติแรก)').setAutocomplete(true));
       s.addStringOption((o) => o.setName('damage').setDescription('สูตรดาเมจ เช่น 1d8+STR (ค่าเริ่มต้น 1d6)'))
@@ -946,11 +1135,11 @@ COMMANDS.push({
         .addStringOption((o) => o.setName('attacker').setDescription('(เฉพาะ DM) ชื่อศัตรู/NPC ที่โจมตี').setAutocomplete(true));
       return s;
     };
-    return new SlashCommandBuilder().setName('combat').setDescription('การต่อสู้แบบเทิร์น (ต่อ 1 ช่อง)')
+    return new SlashCommandBuilder().setName('combat').setDescription('การต่อสู้แบบเทิร์น (ต่อ 1 ช่อง) — ถึงเทิร์นใครคนนั้นกดปุ่มได้เลย')
       .addSubcommand((s) => s.setName('start').setDescription('DM เริ่มการต่อสู้ในช่องนี้'))
       .addSubcommand((s) => s.setName('join').setDescription('เข้าร่วมด้วยตัวละครที่ใช้อยู่ (ทอย initiative)'))
       .addSubcommand(atk)
-      .addSubcommand((s) => s.setName('next').setDescription('จบเทิร์น / เริ่มเทิร์นถัดไป'))
+      .addSubcommand((s) => s.setName('next').setDescription('เริ่มเทิร์นถัดไป (ข้อความเทิร์นมีปุ่มจบเทิร์นอยู่แล้ว)'))
       .addSubcommand((s) => s.setName('board').setDescription('ดูกระดานการต่อสู้'))
       .addSubcommand((s) => s.setName('end').setDescription('DM จบการต่อสู้'));
   },
@@ -958,12 +1147,12 @@ COMMANDS.push({
     const sub = i.options.getSubcommand(); const ch = i.channelId; const dm = isDM(i.member, g); const rs = g.settings.ruleset;
     if (sub === 'start') {
       if (!dm) throw new UErr(DMONLY);
-      if (g.combats[ch]) throw new UErr('ช่องนี้กำลังสู้อยู่แล้ว (จบด้วย /combat end)');
+      if (g.combats[ch]) throw new UErr('ช่องนี้กำลังสู้อยู่แล้ว (จบด้วย /combat option: end)');
       g.combats[ch] = { order: [], cur: null, round: 1 }; save();
-      return i.reply({ content: '⚔️ **เริ่มการต่อสู้!** ผู้เล่นใช้ `/combat join` — DM ใช้ `/dm enemy add` เพิ่มศัตรู แล้วกด `/combat next` เพื่อเริ่มเทิร์นแรก', embeds: [boardEmbed(g, g.combats[ch])] });
+      return i.reply({ content: '⚔️ **เริ่มการต่อสู้!** ผู้เล่นใช้ `/combat` option `join` — DM ใช้ `/dm` option `enemy.add` เพิ่มศัตรู แล้วกด `/combat` option `next` เพื่อเริ่มเทิร์นแรก จากนั้นถึงเทิร์นใครก็กดปุ่มบนข้อความเทิร์นได้เลย', embeds: [boardEmbed(g, g.combats[ch])] });
     }
     const cb = g.combats[ch];
-    if (!cb) throw new UErr('ช่องนี้ยังไม่มีการต่อสู้ (DM ใช้ /combat start)');
+    if (!cb) throw new UErr('ช่องนี้ยังไม่มีการต่อสู้ (DM ใช้ /combat option: start)');
     if (sub === 'board') return i.reply({ embeds: [boardEmbed(g, cb)] });
     if (sub === 'end') { if (!dm) throw new UErr(DMONLY); delete g.combats[ch]; save(); return i.reply('🏁 จบการต่อสู้แล้ว'); }
     if (sub === 'join') {
@@ -977,20 +1166,8 @@ COMMANDS.push({
       if (!cb.order.length) throw new UErr('ยังไม่มีผู้เข้าร่วม');
       const cur = cb.order.find((e) => e.id === cb.cur);
       if (cur && !dm && !(cur.kind === 'pc' && cur.userId === i.user.id)) throw new UErr('เฉพาะเจ้าของเทิร์นหรือ DM เท่านั้น');
-      if (!cb.order.some((e) => entryHp(g, e) > 0)) throw new UErr('ไม่มีใครเหลือให้สู้แล้ว (DM ใช้ /combat end)');
-      const notes = [];
-      if (cur && g.settings.modules.status) {
-        const ent = entOfE(g, cur);
-        if (ent?.effects?.length) { const gone = tickEffects(ent); if (gone.length) notes.push(`✨ ${cur.name}: ${gone.join(', ')} หมดผลแล้ว`); }
-      }
-      let idx = cur ? cb.order.indexOf(cur) : -1;
-      for (let k = 0; k < cb.order.length; k++) {
-        const prev = idx; idx = (idx + 1) % cb.order.length;
-        if (prev !== -1 && idx <= prev) cb.round++;
-        if (entryHp(g, cb.order[idx]) > 0) break;
-      }
-      const now = cb.order[idx]; cb.cur = now.id; save();
-      return i.reply({ content: `🔔 รอบ ${cb.round} — เทิร์นของ **${now.name}**${now.kind === 'pc' ? ` (<@${now.userId}>)` : ''}${notes.length ? `\n${notes.join('\n')}` : ''}`, embeds: [boardEmbed(g, cb)] });
+      const { now, note } = advanceTurn(g, cb);
+      return i.reply(turnPayload(g, cb, now, note));
     }
     if (sub === 'attack') {
       const u = U(g, i.user.id); const atkName = i.options.getString('attacker'); let atk;
@@ -999,34 +1176,15 @@ COMMANDS.push({
         atk = findEntry(cb, atkName); if (!atk) throw new UErr('ไม่พบผู้โจมตีนี้');
       } else {
         atk = cb.order.find((e) => e.kind === 'pc' && e.userId === i.user.id && e.charId === u.active);
-        if (!atk) throw new UErr('คุณยังไม่ได้เข้าร่วม ใช้ /combat join ก่อน');
+        if (!atk) throw new UErr('คุณยังไม่ได้เข้าร่วม ใช้ /combat option: join ก่อน');
         if (cb.cur && cb.cur !== atk.id && !dm) throw new UErr('ยังไม่ถึงเทิร์นของคุณ');
       }
-      const char = atk.kind === 'enemy' ? null : entOfE(g, atk);
-      if (entryHp(g, atk) <= 0) throw new UErr('ผู้โจมตีล้มอยู่ โจมตีไม่ได้');
-      const tgt = findEntry(cb, i.options.getString('target', true)); if (!tgt) throw new UErr('ไม่พบเป้าหมาย (ดูชื่อที่ /combat board)');
-      const mode = i.options.getString('mode'); let bonus = i.options.getInteger('bonus') || 0; let label = ''; const fxNote = [];
-      if (char && g.settings.features.stats) {
-        const k = statKey(g, i.options.getString('stat') || rs.stats[0]);
-        if (k) { bonus += modOf(g, statVal(g, char, k)); label = k; }
-      }
-      if (char && i.options.getBoolean('proficient')) bonus += profBonus(char.level ?? 1);
-      if (char && g.settings.modules.status) { const m = effMod(char); if (m) { bonus += m; fxNote.push(`เอฟเฟกต์ ${fmtMod(m)} 🎲`); } }
-      const rolls = [rnd(20)]; if (mode === 'adv' || mode === 'dis') rolls.push(rnd(20));
-      const nat = mode === 'adv' ? Math.max(...rolls) : mode === 'dis' ? Math.min(...rolls) : rolls[0];
-      const total = nat + bonus; const ac = entryAc(g, tgt); const hit = nat === 20 || (nat !== 1 && total >= ac);
-      let desc = `🎲 d20 [${rolls.join(', ')}]${rolls.length > 1 ? ` → ${nat}` : ''}${bonus ? ` ${fmtMod(bonus)}` : ''}${fxNote.length ? ` (${fxNote.join(', ')})` : ''} = **${total}** vs AC ${ac}\n`;
-      if (hit) {
-        const f = (i.options.getString('damage') || '1d6').replace(/\s+/g, '');
-        const r = evalFormula(f, { g, char }); let dmg = r.total; let txt = r.text;
-        const crit = nat === 20 && g.settings.crit;
-        if (crit) { const r2 = evalFormula(f, { g, char }); dmg += r2.total; txt += ` + ${r2.text}`; }
-        dmg = Math.max(0, dmg); applyDamage(g, tgt, dmg);
-        const left = entryHp(g, tgt);
-        desc += `${crit ? '💥 **คริติคอล!** ' : '✅ โดน! '}ดาเมจ ${txt} = **${dmg}**\n${tgt.name}: HP ${left}/${entryMax(g, tgt)}${left <= 0 ? ' 💀 ล้มแล้ว' : ''}`;
-      } else desc += nat === 1 ? '💨 พลาดอย่างเลวร้าย (nat 1)' : '❌ พลาด';
-      save();
-      return i.reply({ embeds: [new EmbedBuilder().setColor(hit ? 0xef4444 : 0x6b7280).setTitle(`⚔️ ${atk.name} โจมตี ${tgt.name}${label ? ` (${label})` : ''}`).setDescription(desc)] });
+      const tgt = findEntry(cb, i.options.getString('target', true)); if (!tgt) throw new UErr('ไม่พบเป้าหมาย (ดูชื่อที่ /combat option: board)');
+      const stat = i.options.getString('stat'); const damage = i.options.getString('damage'); const cfg = atkCfg(g, atk);
+      if (stat && statKey(g, stat)) cfg.stat = statKey(g, stat);
+      if (damage) cfg.damage = damage.replace(/\s+/g, '');
+      const embed = performAttack(g, cb, atk, tgt, { stat: stat || cfg.stat, damage: damage || cfg.damage, mode: i.options.getString('mode'), proficient: i.options.getBoolean('proficient'), bonus: i.options.getInteger('bonus') || 0 });
+      save(); return i.reply({ embeds: [embed] });
     }
   },
 });
@@ -1071,8 +1229,8 @@ COMMANDS.push({
     if (!isDM(i.member, g)) throw new UErr(DMONLY);
     const sub = i.options.getSubcommand(); const F = g.settings.features; const rs = g.settings.ruleset;
     if (sub === 'list') {
-      const l = Object.values(g.npcs).map((n) => `• **${n.name}**${F.hp ? ` — HP ${n.hp}/${n.maxhp}` : ''}${n.effects?.length ? ` · 🩸 ${n.effects.length}` : ''}`);
-      return reply(i, (l.join('\n') || 'ยังไม่มี NPC (สร้างด้วย /npc add)').slice(0, 1900));
+      const l = Object.values(g.npcs).sort((a, b) => a.no - b.no).map((n) => `**${n.no}.** ${n.name}${F.hp ? ` — HP ${n.hp}/${n.maxhp}` : ''}${n.effects?.length ? ` · 🩸 ${n.effects.length}` : ''}`);
+      return reply(i, ((l.join('\n') || 'ยังไม่มี NPC (สร้างด้วย /npc option: add)') + (l.length ? '\n\n💬 ให้ NPC พูด: พิมพ์ `npc1 ข้อความ` (เลขตามรายการ) ในช่อง Auto Say — ข้อความจะถูกส่งในนาม NPC นั้น' : '')).slice(0, 1900));
     }
     if (sub === 'add') {
       await i.deferReply({ flags: EPH });
@@ -1084,8 +1242,8 @@ COMMANDS.push({
       const mx = i.options.getInteger('maxhp'); const cu = i.options.getInteger('hp');
       if (mx !== null || cu !== null) { n.maxhp = mx ?? cu ?? rs.hp; n.hp = Math.min(cu ?? n.maxhp, n.maxhp); }
       const att = i.options.getAttachment('image'); if (att) n.avatarRef = await storeImage(i, g, att);
-      g.npcs[n.id] = n; logA(g, i, `สร้าง NPC ${n.name}`);
-      return i.editReply({ content: `🎭 สร้าง NPC **${n.name}** แล้ว — แก้รายละเอียดเพิ่มได้ด้วย \`/npc edit\``, embeds: [await entEmbed(g, n, 'n')] });
+      n.no = nextNpcNo(g); g.npcs[n.id] = n; logA(g, i, `สร้าง NPC ${n.name}`);
+      return i.editReply({ content: `🎭 สร้าง NPC **${n.name}** แล้ว (หมายเลข **${n.no}** — พิมพ์ \`npc${n.no} ข้อความ\` ในช่อง Auto Say เพื่อให้ NPC พูด) — แก้รายละเอียดเพิ่มได้ด้วย \`/npc edit\``, embeds: [await entEmbed(g, n, 'n')] });
     }
     const npc = needNpc(g, i.options.getString('npc', true));
     if (sub === 'view') { await i.deferReply({ flags: EPH }); return i.editReply({ embeds: [await entEmbed(g, npc, 'n')] }); }
@@ -1102,7 +1260,7 @@ COMMANDS.push({
     }
     if (sub === 'say') {
       await i.deferReply({ flags: EPH });
-      const sent = await sendAs(i.channel, npc, i.user, { content: compose(headerOf(g, npc), i.options.getString('text', true), ''), allowedMentions: { parse: [] } });
+      const sent = await sendAs(i.channel, npc, i.user, { content: compose(headerOf(g, npc), i.options.getString('text', true), '', npc), allowedMentions: { parse: [] } });
       rememberMsg(g, sent.id, i.user.id, npc); return i.deleteReply();
     }
     if (sub === 'roll') {
@@ -1249,7 +1407,7 @@ COMMANDS.push({
   async run(i, g) {
     const c = activeChar(g, i.user.id); if (!c) throw new UErr('ยังไม่มีตัวละคร ใช้ /character create');
     await i.deferReply({ flags: EPH });
-    const sent = await sendAs(i.channel, c, i.user, { content: compose(headerOf(g, c), i.options.getString('text', true), ''), allowedMentions: { parse: [] } });
+    const sent = await sendAs(i.channel, c, i.user, { content: compose(headerOf(g, c), i.options.getString('text', true), '', c), allowedMentions: { parse: [] } });
     rememberMsg(g, sent.id, i.user.id, c);
     await i.deleteReply();
   },
@@ -1259,7 +1417,8 @@ COMMANDS.push({
   build() {
     return new SlashCommandBuilder().setName('autosay').setDescription('ระบบพูดแทนตัวละครอัตโนมัติ')
       .addSubcommand((s) => s.setName('toggle').setDescription('เปิด/ปิด Auto Say ให้ตัวคุณเอง'))
-      .addSubcommand((s) => s.setName('status').setDescription('ดูสถานะ Auto Say ของคุณ'))
+      .addSubcommand((s) => s.setName('status').setDescription('ดูสถานะ Auto Say ของคุณ (DM จะเห็นรายการ NPC พร้อมหมายเลข)'))
+      .addSubcommand((s) => s.setName('header').setDescription('เปิด/ปิดกล่องสรุป HP/สถานะ บนข้อความของตัวละครที่ใช้อยู่'))
       .addSubcommand((s) => s.setName('edit').setDescription('แก้ข้อความที่ตัวละครของคุณพูดไปแล้ว (ใช้ในช่องเดียวกับข้อความ)')
         .addStringOption((o) => o.setName('message').setDescription('ไอดีหรือลิงก์ข้อความ').setRequired(true))
         .addStringOption((o) => o.setName('text').setDescription('ข้อความใหม่').setRequired(true).setMaxLength(1900)));
@@ -1267,9 +1426,15 @@ COMMANDS.push({
   async run(i, g) {
     const sub = i.options.getSubcommand(); const u = U(g, i.user.id);
     if (sub === 'toggle') { u.autosay = u.autosay === false; save(); return reply(i, u.autosay ? '🟢 เปิด Auto Say ของคุณแล้ว' : '⚫ ปิด Auto Say ของคุณแล้ว (ข้อความจะส่งปกติ)'); }
+    if (sub === 'header') {
+      const c = activeChar(g, i.user.id); if (!c) throw new UErr('ยังไม่มีตัวละคร');
+      c.hideHeader = !c.hideHeader; save();
+      return reply(i, c.hideHeader ? `🙈 ปิดกล่องสรุป HP/สถานะบนข้อความของ **${c.name}** แล้ว` : `👁️ เปิดกล่องสรุป HP/สถานะบนข้อความของ **${c.name}** แล้ว`);
+    }
     if (sub === 'status') {
       const c = activeChar(g, i.user.id);
-      return reply(i, `Auto Say ของคุณ: ${u.autosay === false ? '⚫ ปิด' : '🟢 เปิด'}\nตัวละครที่ใช้พูด: ${c ? `**${c.name}**` : 'ยังไม่มี'}\nช่องนี้ใช้ Auto Say: ${g.settings.autosay.enabled && autosayCovers(g, i.channel) ? '🟢 ใช่' : '⚫ ไม่'}\nพิมพ์ \`#\` หรือ \`-#\` นำหน้าข้อความ = คุยนอกบท (ไม่ถูกแทนที่)`);
+      const npcs = isDM(i.member, g) && Object.keys(g.npcs).length ? `\nNPC (พิมพ์ \`npc<เลข> ข้อความ\` เพื่อให้พูด): ${Object.values(g.npcs).sort((a, b) => a.no - b.no).map((n) => `${n.no}=${n.name}`).join(', ')}` : '';
+      return reply(i, `Auto Say ของคุณ: ${u.autosay === false ? '⚫ ปิด' : '🟢 เปิด'}\nตัวละครที่ใช้พูด: ${c ? `**${c.name}**${c.hideHeader ? ' (ปิดกล่องสรุป)' : ''}` : 'ยังไม่มี'}\nช่องนี้ใช้ Auto Say: ${g.settings.autosay.enabled && autosayCovers(g, i.channel) ? '🟢 ใช่' : '⚫ ไม่'}\nพิมพ์ \`#\`, \`-#\` หรือ \`d\` นำหน้าข้อความ = ไม่ถูกแทนที่ (คุยนอกบท)${npcs}`);
     }
     const id = String(i.options.getString('message', true)).match(/(\d{17,20})\s*$/)?.[1]; const m = id && g.msgMap[id];
     if (!m) throw new UErr('ไม่พบข้อความนี้ (ต้องเป็นข้อความที่บอทส่งแทนตัวละคร)');
@@ -1278,7 +1443,7 @@ COMMANDS.push({
     const ent = g.users[m.userId]?.chars[m.charId] || g.npcs[m.charId];
     try {
       const wh = await getWebhook(i.channel);
-      await wh.editMessage(id, { content: compose(headerOf(g, ent), i.options.getString('text', true), m.rl || ''), threadId: i.channel.isThread() ? i.channel.id : undefined, allowedMentions: { parse: [] } });
+      await wh.editMessage(id, { content: compose(headerOf(g, ent), i.options.getString('text', true), m.rl || '', ent), threadId: i.channel.isThread() ? i.channel.id : undefined, allowedMentions: { parse: [] } });
     } catch { throw new UErr('แก้ไม่สำเร็จ — ต้องใช้คำสั่งนี้ในช่องเดียวกับข้อความนั้น'); }
     return i.editReply('✅ แก้ข้อความแล้ว (กล่องสรุปอัปเดตเป็นค่าล่าสุด)');
   },
@@ -1418,6 +1583,10 @@ COMMANDS.push({
         { name: 'ข้อมูล', value: `ผู้เล่น ${users.length} · ตัวละคร ${chars} · NPC ${Object.keys(g.npcs).length} · ไอเท็ม ${Object.keys(g.items).length} · สถานะสำเร็จรูป ${Object.keys(g.effects).length} · ช่องที่กำลังสู้ ${Object.keys(g.combats).length}` },
         { name: 'Auto Say', value: `ช่อง ${s.autosay.channels.length} · หมวดหมู่ ${s.autosay.categories.length} · ข้อความที่บันทึก ${Object.keys(g.msgMap).length}` },
         { name: 'ระบบ', value: `v${BOT_VERSION} · ${s.paused ? '⏸️ **พักอยู่**' : '▶️ ทำงานปกติ'} · ping ${client.ws.ping}ms · ออนไลน์ ${Math.floor(up / 3600)}ชม. ${Math.floor((up % 3600) / 60)}น. · RAM ${Math.round(process.memoryUsage().rss / 1048576)}MB · data ${Math.round(size / 1024)}KB\nบทบาท DM: ${s.dmRole ? `<@&${s.dmRole}>` : 'ยังไม่ตั้ง (แอดมินเป็น DM)'} · ช่องเก็บรูป: ${s.storageChannel ? `<#${s.storageChannel}>` : 'ยังไม่มี'}` },
+        { name: 'ความเร็วการตอบสนอง', value: (() => {
+          const a = perf.arrivals; const avg = a.length ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) : 0; const mx = a.length ? Math.max(...a) : 0; const lag = perf.lags.length ? Math.max(...perf.lags) : 0;
+          return `คำสั่งถึงบอทช้า (เฉลี่ย/สูงสุด) **${avg}/${mx} ms** จาก ${a.length} คำสั่งล่าสุด · event loop หน่วงสูงสุด **${lag} ms** (5 นาทีล่าสุด)\nถ้าเลขเหล่านี้เกิน ~1500 ms ปัญหาอยู่ที่โฮสต์/เครือข่าย ไม่ใช่โค้ดคำสั่ง`;
+        })() },
         { name: 'พื้นที่บนโฮสต์', value: `โปรเจกต์ทั้งหมด **${mb(prjSz)} MB** (ลิมิตโฮสต์ของคุณ 256 MB)\nnode_modules ${mb(nmSz)} MB · data.json ${mb(size)} MB · สำรองในเครื่อง ${mb(bkSz)} MB\nรูปและไฟล์สำรองอยู่บน Discord ไม่กินพื้นที่โฮสต์: รูป ${s.storageChannel ? `<#${s.storageChannel}>` : '—'} · สำรอง ${s.backupChannel ? `<#${s.backupChannel}>` : '—'}` },
         { name: 'ข้อผิดพลาดล่าสุด', value: lastError ? `<t:${Math.floor(lastError.t / 1000)}:R> ${lastError.where}: ${lastError.msg}`.slice(0, 1000) : 'ไม่มี' },
       );
@@ -1537,6 +1706,10 @@ async function autocomplete(i) {
 async function handleComponent(i) {
   const g = G(i.guild.id); const [p, a, b, c] = i.customId.split(':');
   if (p === 'ap') return adminComponent(i, g, a);
+  if (p === 'rl') return rollComponent(i, g, a, b);
+  if (p === 'rm' && i.isModalSubmit()) return rollModal(i, g, a, b);
+  if (p === 'cb') return combatComponent(i, g, a, b);
+  if (p === 'es' && i.isStringSelectMenu()) return styleSelect(i, g, a, b);
   if (p === 'ee' && i.isStringSelectMenu()) return editSelect(i, g, a, b);
   if (p === 'em' && i.isModalSubmit()) return editModal(i, g, a, b, c);
 }
@@ -1556,6 +1729,8 @@ client.once('ready', async () => {
   for (const guild of client.guilds.cache.values()) await restoreIfEmpty(guild).catch((e) => console.error('กู้ข้อมูลไม่สำเร็จ:', e.message));
   for (const guild of client.guilds.cache.values()) await syncCommands(guild).catch((e) => console.error(`ลงทะเบียนคำสั่งใน ${guild.name} ไม่สำเร็จ:`, e.message));
   console.log('✅ ลงทะเบียนคำสั่งเรียบร้อย');
+  let lastTick = Date.now();
+  setInterval(() => { const n = Date.now(); perf.lags.push(Math.max(0, n - lastTick - 1000)); lastTick = n; if (perf.lags.length > 300) perf.lags.shift(); }, 1000);
   setTimeout(periodicBackups, 2 * 60 * 1000); setInterval(periodicBackups, 6 * 3600 * 1000);
 });
 
@@ -1565,11 +1740,14 @@ client.on('guildCreate', async (guild) => {
 });
 
 client.on('interactionCreate', async (i) => {
+  let guard = null;
   try {
     if (!i.guild) { if (i.isRepliable()) await i.reply({ content: 'ใช้ในเซิร์ฟเวอร์เท่านั้น', flags: EPH }); return; }
     if (i.isAutocomplete()) { await autocomplete(i); return; }
     if (i.isStringSelectMenu() || i.isButton() || i.isModalSubmit()) { await handleComponent(i); return; }
     if (!i.isChatInputCommand()) return;
+    perf.arrivals.push(Date.now() - i.createdTimestamp); if (perf.arrivals.length > 50) perf.arrivals.shift();
+    guard = ackGuard(i);
     const g = G(i.guild.id);
     const name = ALIAS_REV[i.commandName] || i.commandName;
     const def = COMMANDS.find((c) => c.name === name); if (!def) return;
@@ -1577,7 +1755,9 @@ client.on('interactionCreate', async (i) => {
     if (g.settings.paused && !['admin', 'dm'].includes(def.name)) return void (await reply(i, '⏸️ ระบบถูกพักชั่วคราวโดยแอดมิน'));
     shimOptions(i);
     await def.run(i, g);
+    guard?.clear();
   } catch (e) {
+    guard?.clear();
     if (i.isAutocomplete?.()) return;
     let msg;
     if (e instanceof UErr) msg = `⚠️ ${e.message}`;
