@@ -33,7 +33,7 @@ if (!TOKEN) {
 }
 const EPH = MessageFlags.Ephemeral;
 const COLOR = 0x8b5cf6;
-const BOT_VERSION = '2.3.1';
+const BOT_VERSION = '2.5.0';
 const perf = { arrivals: [], lags: [] }; // วัดความเร็ว: คำสั่งถึงบอทช้าแค่ไหน / event loop หน่วงไหม
 let lastError = null;
 
@@ -59,12 +59,12 @@ process.on('unhandledRejection', (e) => { lastError = { t: Date.now(), where: 'u
 
 const MODULES = {
   roll: '🎲 ทอยเต๋า', character: '🧙 ตัวละคร', inventory: '🎒 กระเป๋า/ไอเท็ม', combat: '⚔️ การต่อสู้',
-  status: '🩸 สถานะ/เอฟเฟกต์', environment: '🌡️ สภาพแวดล้อม (อุณหภูมิ/ออกซิเจน)', npc: '🎭 NPC (สำหรับ DM)', autosay: '💬 Auto Say / Say',
+  status: '🩸 สถานะ/เอฟเฟกต์', environment: '🌡️ สภาพแวดล้อม (ร้อน/หนาว/ออกซิเจน)', keyword: '🔖 คีย์เวิร์ด (แอดมิน)', qte: '🎮 QTE มินิเกม', npc: '🎭 NPC (สำหรับ DM)', autosay: '💬 Auto Say / Say',
 };
 const MODULE_DESC = {
   roll: 'คำสั่ง /roll และมาโคร', character: 'สร้าง/ดู/แก้ตัวละคร', inventory: 'กระเป๋า ไอเท็ม และการให้ของ',
   combat: 'ลำดับเทิร์นและการโจมตี', status: 'พิษ บาดเจ็บ ฯลฯ พร้อมแต้มเต๋าที่ปรับ', npc: 'DM สร้าง/พูด/ทอยในนาม NPC',
-  autosay: 'ให้ตัวละครพูดผ่านชื่อและรูปตัวเอง', environment: '/envi พื้นที่ อุณหภูมิ ออกซิเจน และระดับผลกระทบที่ GM คุมเอง',
+  autosay: 'ให้ตัวละครพูดผ่านชื่อและรูปตัวเอง', environment: '/envi แผงระดับความร้อน/หนาว/ออกซิเจน ปรับด้วยปุ่ม +/−', keyword: 'แท็กผู้เล่น + คีย์เวิร์ด เช่น +hp -hp =hp (ใช้ร่วมกับ Auto Say)', qte: 'มินิเกม QTE: ประกาศ เข้าร่วม พร้อม เริ่ม ตอบในแชท',
 };
 const FEATURES = {
   hp: '❤️ ระบบ HP', stats: '📊 ค่าสถานะ (STR/DEX…)', money: '🪙 เงินและสกุลเงิน', level: '⭐ เลเวลและ EXP', bio: '📖 ประวัติตัวละคร',
@@ -103,8 +103,18 @@ function G(gid) {
   s.reply ||= {}; s.reply.show ??= true; s.reply.ping ??= true; s.reply.both ??= true;
   s.playerEdit ??= true; s.crit ??= true; s.paused ??= false; s.maxChars ??= 5; s.dmRole ??= null;
   s.statusBox ??= true; s.aliases ??= false; s.storageChannel ??= null; s.backupChannel ??= null; s.cloudBackup ??= true; s.lastBackupHash ??= '';
-  g.users ||= {}; g.items ||= {}; g.combats ||= {}; g.logs ||= []; g.msgMap ||= {}; g.npcs ||= {}; g.effects ||= {}; g.areas ||= {}; g.areaLinks ||= {};
+  g.users ||= {}; g.items ||= {}; g.combats ||= {}; g.logs ||= []; g.msgMap ||= {}; g.npcs ||= {}; g.effects ||= {}; g.areas ||= {}; g.areaLinks ||= {}; g.keywords ||= {};
   for (const n of Object.values(g.npcs)) if (!n.no) n.no = nextNpcNo(g);
+  for (const a of Object.values(g.areas)) {
+    if (a.temperature !== undefined || a.oxygen !== undefined) { // แปลงค่าอุณหภูมิ/ออกซิเจนแบบเดิมเป็นระดับ 0–4 (ครั้งเดียว)
+      const t = a.temperature; const o = a.oxygen;
+      a.heat ??= t == null ? 0 : t >= 50 ? 4 : t >= 42 ? 3 : t >= 35 ? 2 : t >= 30 ? 1 : 0;
+      a.cold ??= t == null ? 0 : t <= -30 ? 4 : t <= -15 ? 3 : t <= 0 ? 2 : t <= 10 ? 1 : 0;
+      a.oxy ??= o == null ? 0 : o < 12 ? 4 : o < 15 ? 3 : o < 18 ? 2 : o < 20 ? 1 : 0;
+      delete a.temperature; delete a.oxygen; delete a.humidity; delete a.pressure;
+    }
+    a.heat ??= 0; a.cold ??= 0; a.oxy ??= 0;
+  }
   return g;
 }
 const U = (g, uid) => (g.users[uid] ||= { active: null, autosay: true, macros: {}, chars: {} });
@@ -138,7 +148,7 @@ function validStatNames(str) {
   const list = [...new Set(String(str).split(/[,\n]+/).map((x) => x.trim()).filter(Boolean))];
   if (!list.length || list.length > 12) throw new UErr('ใส่ชื่อสถิติ 1–12 ชื่อ คั่นด้วยจุลภาค');
   for (const n of list) {
-    if (!/^[\p{L}\p{N}_]{1,12}$/u.test(n) || /^\d+$/.test(n) || /^\d*d\d+/i.test(n) || ['LVL', 'PROF'].includes(n.toUpperCase())) {
+    if (!/^[\p{L}\p{M}\p{N}_]{1,12}$/u.test(n) || /^\d+$/.test(n) || /^\d*d\d+/i.test(n) || ['LVL', 'PROF'].includes(n.toUpperCase())) {
       throw new UErr(`ชื่อสถิติ "${n}" ใช้ไม่ได้ (ตัวอักษร/ตัวเลข/_ ไม่เกิน 12 ตัว, ห้ามเป็นตัวเลขล้วน, ห้ามหน้าตาเหมือนเต๋าเช่น d20, ห้ามใช้ LVL/PROF)`);
     }
   }
@@ -247,9 +257,8 @@ function headerOf(g, ent) {
 function envFootOf(g, ent) {
   const s = g.settings; if (!s.statusBox || !ent || ent.hideHeader || !s.modules.environment) return '';
   const a = ent.env?.areaId ? g.areas[ent.env.areaId] : null; if (!a) return '';
-  const t = a.temperature != null ? `${a.temperature} °C 🌡️` : ''; const o = a.oxygen != null ? `${a.oxygen} % O₂ 🫁` : '';
-  if (!t && !o) return '';
-  return `-# \`[ ${t} | ${o} | ]\``;
+  const l = Object.keys(ENVK).filter((k) => a[k] > 0).map((k) => `${ENVK[k].icon}L${a[k]}`);
+  return l.length ? `-# \`[ ${l.join(' | ')} | ]\`` : '';
 }
 // ข้อความที่เป็นอีโมจิล้วน (หนึ่งตัวหรือหลายตัว): ไม่ใส่กล่องสรุป/สภาพแวดล้อม/รูปแบบ
 const EMOJI_UNIT = String.raw`(?:<a?:\w+:\d+>|\p{Regional_Indicator}{2}|[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})*(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})*)*)`;
@@ -454,19 +463,19 @@ async function handleAutosay(msg, g) {
   const s = g.settings;
   const u = U(g, msg.author.id);
   const text0 = msg.content || '';
-  if (/^\s*(?:-?#|d)/i.test(text0)) return;                 // ขึ้นต้นด้วย #, -# หรือ d = ไม่แทนที่ (คุยนอกบท / ใช้บอททอยเต๋าอื่น)
+  if (/^\s*(?:-?#|d)/i.test(text0)) return false;                 // ขึ้นต้นด้วย #, -# หรือ d = ไม่แทนที่ (คุยนอกบท / ใช้บอททอยเต๋าอื่น)
   let speaker = activeChar(g, msg.author.id); let text = text0;
   // DM พิมพ์ npc<เลข> นำหน้า = ให้ NPC ตัวนั้นพูด (ตัดส่วนนำหน้าออก แล้วทำงานแบบ Auto Say ตามปกติ)
   const nm = text0.match(/^\s*npc\s*(\d{1,3})(?:\s*[:：]\s*|\s+|$)([\s\S]*)$/i);
   if (nm && isDM(msg.member, g)) {
     const npc = Object.values(g.npcs).find((n) => n.no === +nm[1]);
-    if (!npc) { await hintNoNpc(msg, +nm[1]); return; }
+    if (!npc) { await hintNoNpc(msg, +nm[1]); return false; }
     npc.effects ||= []; speaker = npc; text = nm[2];
-  } else if (u.autosay === false) return;
-  if (!speaker) { await hintNoChar(msg); return; }           // ยังไม่มีตัวละคร: บอกวิธีสร้าง ไม่ปล่อยให้เงียบ
-  if (!text.trim() && msg.attachments.size === 0) return;
+  } else if (u.autosay === false) return false;
+  if (!speaker) { await hintNoChar(msg); return false; }           // ยังไม่มีตัวละคร: บอกวิธีสร้าง ไม่ปล่อยให้เงียบ
+  if (!text.trim() && msg.attachments.size === 0) return false;
   const perms = msg.channel.permissionsFor(msg.guild.members.me);
-  if (!perms?.has([PermissionFlagsBits.ManageMessages, PermissionFlagsBits.ManageWebhooks])) return;
+  if (!perms?.has([PermissionFlagsBits.ManageMessages, PermissionFlagsBits.ManageWebhooks])) return false;
 
   const allowedUsers = new Set();
   for (const m of text.matchAll(/<@!?(\d+)>/g)) allowedUsers.add(m[1]);
@@ -487,11 +496,15 @@ async function handleAutosay(msg, g) {
       if (tag && s.reply.ping) allowedUsers.add(refUserId);
     }
   }
-  const content = compose(headerOf(g, speaker), text, replyLine, speaker, envFootOf(g, speaker));
+  // คีย์เวิร์ดของแอดมิน: อ่านจากข้อความที่ Auto Say จะโพสต์ (หลังตัด npc<เลข> แล้ว) และทำครั้งเดียว ไม่ซ้ำกับต้นฉบับที่ถูกลบ
+  const kw = await runKeywords(msg, g, text);
+  const kwLines = kw ? [...kw.lines, ...kw.errors.map((e) => `⚠️ ${e}`)].map((l) => `-# ${l.replace(/\n/g, ' ').slice(0, 300)}`).join('\n') : '';
+  const content = compose(headerOf(g, speaker), text, replyLine, speaker, [envFootOf(g, speaker), kwLines].filter(Boolean).join('\n'));
   const files = [...msg.attachments.values()].map((a) => ({ attachment: a.url, name: a.name }));
   const sent = await sendAs(msg.channel, speaker, msg.author, { content: content || undefined, files, allowedMentions: { parse: [], users: [...allowedUsers] } });
   rememberMsg(g, sent.id, msg.author.id, speaker, replyLine);
   await msg.delete().catch(() => {});
+  return true;
 }
 
 // =============================================================================
@@ -752,9 +765,11 @@ function rollPanel(g, uid, mode = 'normal') {
 async function rollPost(i, g, char, title, formula, mode) {
   const r = rollFx(g, char, applyMode(formula, mode));
   const who = i.member?.displayName ?? i.user.username;
-  const e = new EmbedBuilder().setColor(COLOR).setTitle(title).setDescription(`${r.text} = **${r.total}**`).setFooter({ text: char ? `${char.name} · ${who}` : who });
+  const e = new EmbedBuilder().setColor(COLOR).setTitle(title).setDescription(`${r.text} = **${r.total}**`)
+    .setAuthor({ name: `${who} ทอยเต๋า`, iconURL: i.user.displayAvatarURL() }).setFooter({ text: char ? `${char.name} · ${who}` : who });
+  const payload = { content: `🎲 <@${i.user.id}>`, embeds: [e], allowedMentions: { parse: [] } }; // แท็กชื่อผู้ทอยไว้ (ไม่ ping) กันสับสนเวลาหลายคนทอยติดกัน
   await i.deferUpdate();
-  try { await i.channel.send({ embeds: [e] }); } catch { await i.followUp({ embeds: [e] }); }
+  try { await i.channel.send(payload); } catch { await i.followUp(payload); }
 }
 async function rollComponent(i, g, a, b) {
   const uid = i.user.id; const u = U(g, uid); const char = activeChar(g, uid); const mode = b === 'adv' || b === 'dis' ? b : 'normal';
@@ -1163,7 +1178,7 @@ async function combatComponent(i, g, a, b) {
     const tgt = cb.order.find((x) => x.id === i.values[0]); if (!tgt) throw new UErr('ไม่พบเป้าหมายนี้แล้ว');
     const embed = performAttack(g, cb, e, tgt, { stat: cfg.stat, damage: cfg.damage, mode: cfg.mode }); save();
     await i.update(turnPayload(g, cb, e));
-    return i.followUp({ embeds: [embed] });
+    return i.followUp({ content: `⚔️ <@${i.user.id}>`, embeds: [embed], allowedMentions: { parse: [] } });
   }
   return undefined;
 }
@@ -1332,13 +1347,16 @@ COMMANDS.push({
   },
 });
 
-// ---------- /envi (สภาพแวดล้อม: อุณหภูมิ ความร้อน–หนาว ออกซิเจน) ----------
-const ENV_DM = new Set(['increase', 'decrease', 'set-severity', 'reset', 'create', 'edit', 'delete', 'set', 'sensation', 'assign', 'unassign', 'occupants']);
-const findArea = (g, name) => { const q = ikey(name); const l = Object.values(g.areas); return l.find((a) => ikey(a.name) === q) || l.find((a) => ikey(a.name).includes(q)); };
-const needArea = (g, name) => {
-  if (!name) throw new UErr('ระบุพื้นที่ในช่อง area');
-  const a = findArea(g, name); if (!a) throw new UErr('ไม่พบพื้นที่นี้ (ดูรายการด้วย /envi option: list)'); return a;
+// ---------- /envi (แผงระดับ ความร้อน / ความหนาว / ออกซิเจน — ปรับด้วยปุ่ม +/− เหมือนแผงทอยเต๋า) ----------
+const ENVN = {
+  heat: ['ปกติ', 'อุ่น/ร้อนเล็กน้อย', 'ร้อนจัด', 'ร้อนรุนแรง', 'ร้อนวิกฤต'],
+  cold: ['ปกติ', 'เย็น/หนาวเล็กน้อย', 'หนาวจัด', 'หนาวรุนแรง', 'หนาววิกฤต'],
+  oxy: ['ปกติ', 'อากาศเบาบางเล็กน้อย', 'ออกซิเจนน้อย', 'ขาดแคลนหนัก', 'แทบไม่มีออกซิเจน'],
 };
+const ENV_TH = { heat: 'ความร้อน', cold: 'ความหนาว', oxy: 'ออกซิเจนขาด' };
+const ENV_KEYS = Object.keys(ENVK);
+const getLv = (t, k) => (t.kind === 'a' ? (t.ent[k] || 0) : envOf(t.ent)[k] || 0);
+const setLv = (t, k, v) => { if (t.kind === 'a') t.ent[k] = v; else envOf(t.ent)[k] = v; };
 // ลำดับความสำคัญ: Thread > Channel > Category
 function resolveArea(g, channel) {
   const chain = [channel.id];
@@ -1348,178 +1366,543 @@ function resolveArea(g, channel) {
   return null;
 }
 const areaLinksOf = (g, a) => Object.entries(g.areaLinks).filter(([, id]) => id === a.id).map(([cid]) => `<#${cid}>`);
+function occupantsOf(g, areaId) {
+  const out = [];
+  for (const [uid, u] of Object.entries(g.users)) for (const c of Object.values(u.chars)) if (c.env?.areaId === areaId) out.push({ tok: `c-${uid}-${c.id}`, name: c.name, ent: c, owner: uid, npc: false });
+  for (const n of Object.values(g.npcs)) if (n.env?.areaId === areaId) out.push({ tok: `n-${n.id}`, name: n.name, ent: n, npc: true });
+  return out;
+}
+const sevLines = (ent) => { const v = envOf(ent); return ENV_KEYS.map((k) => `${ENVK[k].icon} ${ENVK[k].name}: **L${v[k]} ${ENVN[k][v[k]]}**${SEV[v[k]].mod ? ` (${fmtMod(SEV[v[k]].mod)} 🎲)` : ''}`); };
+const sevShort = (ent) => { const v = envOf(ent); const l = ENV_KEYS.filter((k) => v[k] > 0).map((k) => `${ENVK[k].icon}L${v[k]}`); return l.length ? l.join(' ') : 'ปกติ'; };
 function areaEmbed(g, a, withLinks = true) {
   const e = new EmbedBuilder().setColor(0x0ea5e9).setTitle(`🌡️ ${a.name}`);
   const d = []; if (a.sensation) d.push(`*${a.sensation}*`); if (a.description) d.push(a.description);
-  if (d.length) e.setDescription(d.join('\n\n').slice(0, 4000));
-  const f = [];
-  if (a.temperature != null) f.push({ name: '🌡️ อุณหภูมิ', value: `${a.temperature} °C`, inline: true });
-  if (a.oxygen != null) f.push({ name: '🫁 ออกซิเจน', value: `${a.oxygen} %`, inline: true });
-  if (a.humidity != null) f.push({ name: '💧 ความชื้น', value: `${a.humidity} %`, inline: true });
-  if (a.pressure != null) f.push({ name: '⏲️ ความดัน', value: `${a.pressure} kPa`, inline: true });
-  if (a.type) f.push({ name: 'ประเภท', value: a.type, inline: true });
-  if (f.length) e.addFields(f);
+  d.push(ENV_KEYS.map((k) => `${ENVK[k].icon} ${ENV_TH[k]}: **L${a[k] || 0} ${ENVN[k][a[k] || 0]}**`).join('\n'));
+  e.setDescription(d.join('\n\n').slice(0, 4000));
+  if (a.type) e.addFields({ name: 'ประเภท', value: a.type, inline: true });
   if (withLinks) { const l = areaLinksOf(g, a); if (l.length) e.addFields({ name: 'ผูกกับ', value: l.join(', ').slice(0, 1000) }); }
   return e;
 }
-const sevLines = (ent) => { const v = envOf(ent); return Object.keys(ENVK).map((k) => `${ENVK[k].icon} ${ENVK[k].name}: **L${v[k]} ${SEV[v[k]].n}**${SEV[v[k]].mod ? ` (${fmtMod(SEV[v[k]].mod)} 🎲)` : ''}`); };
-const sevShort = (ent) => { const v = envOf(ent); const l = Object.keys(ENVK).filter((k) => v[k] > 0).map((k) => `${ENVK[k].icon}L${v[k]}`); return l.length ? l.join(' ') : 'ปกติ'; };
-function applyAreaFields(i, a) {
-  const n = i.options.getString('name'); if (n && n.trim()) a.name = n.trim().slice(0, 50);
-  for (const k of ['temperature', 'oxygen', 'humidity', 'pressure']) { const v = i.options.getNumber(k); if (v !== null) a[k] = v; }
-  for (const k of ['type', 'description', 'sensation']) { const v = i.options.getString(k); if (v !== null) a[k] = v.trim() === '-' ? '' : v.trim().slice(0, 1000); }
+function resolveTok(g, tok) {
+  const [kind, x, y] = String(tok).split('-');
+  if (kind === 'a' && g.areas[x]) return { kind, tok, ent: g.areas[x], label: `📍 ${g.areas[x].name}` };
+  if (kind === 'c' && g.users[x]?.chars[y]) { const c = g.users[x].chars[y]; c.effects ||= []; return { kind, tok, ent: c, owner: x, label: c.name }; }
+  if (kind === 'n' && g.npcs[x]) { const n = g.npcs[x]; n.effects ||= []; return { kind, tok, ent: n, label: `🎭 ${n.name}` }; }
+  throw new UErr('ไม่พบเป้าหมายนี้แล้ว (อาจถูกลบ) — เลือกเป้าหมายใหม่ที่เมนู 🎯');
 }
-function pickTarget(i, g, dm) {
-  const npcName = i.options.getString('npc'); const user = i.options.getUser('user');
-  if (npcName) { if (!dm) throw new UErr(DMONLY); return { ent: needNpc(g, npcName), owner: null }; }
-  if (user && user.id !== i.user.id) {
-    if (!dm) throw new UErr(DMONLY);
-    const c = activeChar(g, user.id); if (!c) throw new UErr('ผู้เล่นคนนี้ยังไม่มีตัวละคร'); return { ent: c, owner: user.id };
+function defaultTok(g, i, dm) {
+  const own = activeChar(g, i.user.id); const ownTok = own ? `c-${i.user.id}-${own.id}` : null;
+  if (!dm) return ownTok;
+  const r = resolveArea(g, i.channel); if (r) return `a-${r.area.id}`;
+  const n = Object.values(g.npcs)[0];
+  return ownTok || (n ? `n-${n.id}` : null);
+}
+const evBtn = (id, label, emoji, style = ButtonStyle.Secondary, dis = false) => {
+  const b = new ButtonBuilder().setCustomId(id).setLabel(label.slice(0, 80)).setStyle(style).setDisabled(!!dis);
+  if (emoji) b.setEmoji(emoji);
+  return b;
+};
+const lvRow = (tok, k, lv, withMod) => new ActionRowBuilder().addComponents(
+  evBtn(`ev:adj:${tok}:${k}:-1`, '−', null, ButtonStyle.Secondary, lv <= 0),
+  evBtn(`ev:noop:${k}`, `${ENVK[k].icon} ${ENV_TH[k]} L${lv} ${ENVN[k][lv]}${withMod && SEV[lv].mod ? ` (${fmtMod(SEV[lv].mod)}🎲)` : ''}`, null, lv > 0 ? ButtonStyle.Danger : ButtonStyle.Secondary, true),
+  evBtn(`ev:adj:${tok}:${k}:1`, '+', null, ButtonStyle.Success, lv >= 4),
+  evBtn(`ev:adj:${tok}:${k}:0`, '0', null, ButtonStyle.Secondary, lv === 0));
+function targetSelectRow(g, i, t) {
+  const opts = []; const seen = new Set();
+  const add = (value, label, description) => {
+    if (seen.has(value) || opts.length >= 25) return; seen.add(value);
+    opts.push({ label: label.slice(0, 100), value, description: description?.slice(0, 100), default: value === t.tok });
+  };
+  add(t.tok, t.label, 'เป้าหมายปัจจุบัน');
+  const r = resolveArea(g, i.channel);
+  if (r) {
+    add(`a-${r.area.id}`, `📍 พื้นที่: ${r.area.name}`, 'ระดับของพื้นที่นี้');
+    for (const o of occupantsOf(g, r.area.id)) add(o.tok, o.npc ? `🎭 ${o.name}` : o.name, `อยู่ในพื้นที่ · ${sevShort(o.ent)}`);
   }
-  const c = activeChar(g, i.user.id); if (!c) throw new UErr('ยังไม่มีตัวละคร — สร้างด้วย /character (option: create)');
-  return { ent: c, owner: i.user.id };
+  for (const n of Object.values(g.npcs).sort((x, y) => x.no - y.no)) add(`n-${n.id}`, `🎭 ${n.name}`, `NPC หมายเลข ${n.no}`);
+  return new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId('ev:tgt').setPlaceholder('🎯 เลือกเป้าหมาย (พื้นที่ / ตัวละคร / NPC)').addOptions(opts));
+}
+function envPanel(g, i, tok) {
+  const dm = isDM(i.member, g);
+  if (!dm) tok = defaultTok(g, i, false);
+  else if (!tok) tok = defaultTok(g, i, true);
+  if (!tok) {
+    const e = new EmbedBuilder().setColor(0x0ea5e9).setTitle('🌡️ แผงสภาพแวดล้อม').setDescription(dm
+      ? 'ยังไม่มีเป้าหมาย — กด ⚙️ เพื่อสร้างพื้นที่และผูกกับห้องนี้ หรือ 🔎 เพื่อหาตัวละคร/NPC'
+      : 'คุณยังไม่มีตัวละคร — สร้างด้วย /character');
+    return { embeds: [e], components: dm ? [new ActionRowBuilder().addComponents(evBtn('ev:mgr', 'จัดการพื้นที่', '⚙️', ButtonStyle.Primary), evBtn('ev:find', 'หาเป้าหมาย', '🔎'))] : [] };
+  }
+  const t = resolveTok(g, tok); const lines = [];
+  if (t.kind === 'a') {
+    const a = t.ent; if (a.sensation) lines.push(`*${a.sensation}*`); if (a.description) lines.push(a.description);
+    lines.push('**ระดับของพื้นที่** — แสดงเป็นกล่องเล็กท้ายข้อความของผู้อยู่ในพื้นที่ (ไม่ปรับแต้มให้อัตโนมัติ — ใช้ปุ่ม ⬇️ เมื่อต้องการส่งระดับนี้ให้ผู้อยู่ในพื้นที่)');
+    lines.push(ENV_KEYS.map((k) => `${ENVK[k].icon} ${ENV_TH[k]}: **L${a[k] || 0} ${ENVN[k][a[k] || 0]}**`).join('\n'));
+    lines.push(`ผูกกับ: ${areaLinksOf(g, a).join(', ') || '—'} · ผู้อยู่ในพื้นที่ ${occupantsOf(g, a.id).length} ตัว`);
+  } else {
+    const v = envOf(t.ent); const ar = v.areaId ? g.areas[v.areaId] : null; const m = effMod(t.ent, g);
+    lines.push(ar ? `📍 อยู่ที่ **${ar.name}**${ar.sensation ? `\n*${ar.sensation}*` : ''}` : '📍 ยังไม่ได้เข้าพื้นที่ใด');
+    lines.push(sevLines(t.ent).join('\n')); lines.push(`รวมปรับแต้มเต๋า: **${m ? `${fmtMod(m)} 🎲` : '0'}**`);
+  }
+  const e = new EmbedBuilder().setColor(0x0ea5e9).setTitle(`🌡️ แผงสภาพแวดล้อม — ${t.label}`).setDescription(lines.join('\n').slice(0, 4000));
+  const rows = [];
+  if (dm) {
+    for (const k of ENV_KEYS) rows.push(lvRow(tok, k, getLv(t, k), t.kind !== 'a'));
+    rows.push(targetSelectRow(g, i, t));
+    const inArea = t.kind !== 'a' && !!envOf(t.ent).areaId;
+    rows.push(new ActionRowBuilder().addComponents(
+      evBtn('ev:mgr', 'จัดการพื้นที่', '⚙️'), evBtn('ev:find', 'หาเป้าหมาย', '🔎'), evBtn(`ev:rst:${tok}`, 'รีเซ็ตทั้งหมด', '🧯'),
+      t.kind === 'a' ? evBtn(`ev:apply:${tok}`, 'ใช้กับผู้อยู่ในพื้นที่', '⬇️', ButtonStyle.Primary)
+        : inArea ? evBtn(`ev:leave:${tok}`, 'ออกจากพื้นที่', '🚶') : evBtn(`ev:enter:${tok}`, 'เข้าพื้นที่ห้องนี้', '🚪', ButtonStyle.Primary),
+      evBtn(`ev:pub:${tok}`, 'ส่งสรุปเข้าแชท', '📋')));
+  } else {
+    const inArea = !!envOf(t.ent).areaId;
+    rows.push(new ActionRowBuilder().addComponents(
+      evBtn(`ev:enter:${tok}`, 'เข้าพื้นที่ห้องนี้', '🚪', ButtonStyle.Primary), evBtn(`ev:leave:${tok}`, 'ออกจากพื้นที่', '🚶', ButtonStyle.Secondary, !inArea),
+      evBtn('ev:info', 'ข้อมูลพื้นที่ห้องนี้', '📍'), evBtn(`ev:ref:${tok}`, 'รีเฟรช', '🔄')));
+  }
+  return { embeds: [e], components: rows };
+}
+function mgrPanel(g, i, sel, confirmDel = false, note = '') {
+  const areas = Object.values(g.areas).slice(0, 25); const r = resolveArea(g, i.channel); const has = !!(sel && g.areas[sel]); const sid = has ? sel : 'x';
+  const e = new EmbedBuilder().setColor(0x0ea5e9).setTitle('⚙️ จัดการพื้นที่').setDescription([
+    note,
+    `ที่นี่ (${i.channel.isThread() ? 'เธรด' : 'ห้อง'}): ${r ? `ใช้พื้นที่ **${r.area.name}** (ผูกที่ <#${r.via}>)` : 'ยังไม่มีพื้นที่'}`,
+    'เลือกพื้นที่ในเมนู แล้วผูกกับห้อง/เธรด/Category หรือแก้ไข (ลำดับความสำคัญ: Thread > Channel > Category)',
+    areas.length ? areas.map((a) => `• **${a.name}** — ${areaLinksOf(g, a).join(', ') || 'ยังไม่ผูก'}`).join('\n') : 'ยังไม่มีพื้นที่ — กด ➕ สร้างพื้นที่ใหม่',
+  ].filter(Boolean).join('\n').slice(0, 4000));
+  const rows = [];
+  if (areas.length) rows.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId('ev:msel').setPlaceholder('เลือกพื้นที่')
+    .addOptions(areas.map((a) => ({ label: a.name.slice(0, 100), value: a.id, description: areaLinksOf(g, a).length ? 'ผูกไว้แล้ว' : 'ยังไม่ผูก', default: a.id === sel })))));
+  rows.push(new ActionRowBuilder().addComponents(...(confirmDel && has
+    ? [evBtn(`ev:delyes:${sid}`, `ยืนยันลบ ${g.areas[sid].name}`, '✅', ButtonStyle.Danger), evBtn(`ev:delno:${sid}`, 'ยกเลิก', '↩️')]
+    : [evBtn(`ev:bind:${sid}`, 'ผูกห้อง/เธรดนี้', '🔗', ButtonStyle.Primary, !has), evBtn(`ev:bindcat:${sid}`, 'ผูก Category นี้', '📁', ButtonStyle.Primary, !has),
+      evBtn(`ev:unbind:${sid}`, 'เลิกผูกที่นี่', '❌', ButtonStyle.Secondary, !has), evBtn(`ev:edit:${sid}`, 'แก้ไข', '✏️', ButtonStyle.Secondary, !has),
+      evBtn(`ev:del:${sid}`, 'ลบ', '🗑️', ButtonStyle.Danger, !has)])));
+  rows.push(new ActionRowBuilder().addComponents(evBtn('ev:new', 'สร้างพื้นที่ใหม่', '➕', ButtonStyle.Success), evBtn(`ev:occ:${sid}`, 'ใครอยู่ในพื้นที่', '👥', ButtonStyle.Secondary, !has), evBtn('ev:back', 'กลับแผงระดับ', '⬅️')));
+  return { embeds: [e], components: rows };
+}
+function areaModal(a) {
+  const S = TextInputStyle.Short; const P = TextInputStyle.Paragraph;
+  return new ModalBuilder().setCustomId(a ? `evm:edit:${a.id}` : 'evm:new').setTitle(a ? 'แก้ไขพื้นที่' : 'สร้างพื้นที่ใหม่').addComponents(
+    textRow('name', 'ชื่อพื้นที่', S, a?.name || '', true), textRow('type', 'ประเภท เช่น ถ้ำ ทะเลทราย ขั้วโลก', S, a?.type || '', false),
+    textRow('sensation', 'คำบรรยายความรู้สึกเมื่ออยู่ในพื้นที่', P, a?.sensation || '', false), textRow('description', 'คำอธิบายพื้นที่', P, a?.description || '', false));
+}
+async function postPublic(i, payload) { try { await i.channel.send(payload); } catch { await i.followUp(payload); } }
+async function envComponent(i, g, a, b, c, d) {
+  const dm = isDM(i.member, g); const needDM = () => { if (!dm) throw new UErr(DMONLY); };
+  if (i.isStringSelectMenu()) {
+    needDM(); const v = i.values[0];
+    if (a === 'tgt') return i.update(envPanel(g, i, v));
+    if (a === 'msel') return i.update(mgrPanel(g, i, v));
+    return undefined;
+  }
+  switch (a) {
+    case 'noop': return i.deferUpdate();
+    case 'ref': return i.update(envPanel(g, i, b));
+    case 'adj': {
+      needDM(); const t = resolveTok(g, b); if (!ENVK[c]) throw new UErr('ไม่รู้จักชนิดนี้');
+      const cur = getLv(t, c); const nl = d === '0' ? 0 : clamp(cur + Number(d), 0, 4); setLv(t, c, nl); save();
+      logA(g, i, `${ENVK[c].name} ของ ${t.label}: L${cur} → L${nl}`); return i.update(envPanel(g, i, b));
+    }
+    case 'rst': { needDM(); const t = resolveTok(g, b); for (const k of ENV_KEYS) setLv(t, k, 0); save(); logA(g, i, `รีเซ็ตระดับของ ${t.label}`); return i.update(envPanel(g, i, b)); }
+    case 'apply': {
+      needDM(); const t = resolveTok(g, b); if (t.kind !== 'a') throw new UErr('ใช้ได้กับเป้าหมายที่เป็นพื้นที่เท่านั้น');
+      const occ = occupantsOf(g, t.ent.id); for (const o of occ) for (const k of ENV_KEYS) envOf(o.ent)[k] = t.ent[k] || 0;
+      save(); logA(g, i, `ใช้ระดับของ ${t.label} กับผู้อยู่ในพื้นที่ ${occ.length} ตัว`);
+      await i.update(envPanel(g, i, b)); return i.followUp({ content: `⬇️ ส่งระดับของ **${t.ent.name}** ให้ผู้อยู่ในพื้นที่ ${occ.length} ตัวแล้ว`, flags: EPH });
+    }
+    case 'find': needDM(); return i.showModal(new ModalBuilder().setCustomId('evm:find').setTitle('หาตัวละคร / NPC').addComponents(textRow('q', 'ชื่อตัวละครหรือ NPC', TextInputStyle.Short, '', true)));
+    case 'mgr': needDM(); return i.update(mgrPanel(g, i, null));
+    case 'back': needDM(); return i.update(envPanel(g, i, null));
+    case 'new': needDM(); return i.showModal(areaModal(null));
+    case 'edit': { needDM(); if (!g.areas[b]) throw new UErr('เลือกพื้นที่ก่อน'); return i.showModal(areaModal(g.areas[b])); }
+    case 'del': { needDM(); if (!g.areas[b]) throw new UErr('เลือกพื้นที่ก่อน'); return i.update(mgrPanel(g, i, b, true)); }
+    case 'delno': needDM(); return i.update(mgrPanel(g, i, b));
+    case 'delyes': {
+      needDM(); const ar = g.areas[b]; if (!ar) throw new UErr('ไม่พบพื้นที่นี้แล้ว');
+      for (const [cid, aid] of Object.entries(g.areaLinks)) if (aid === ar.id) delete g.areaLinks[cid];
+      const occ = occupantsOf(g, ar.id); for (const o of occ) o.ent.env.areaId = null;
+      delete g.areas[ar.id]; save(); logA(g, i, `ลบพื้นที่ ${ar.name}`);
+      return i.update(mgrPanel(g, i, null, false, `🗑️ ลบพื้นที่ **${ar.name}** แล้ว (นำผู้อยู่ในพื้นที่ ${occ.length} ตัวออก ระดับที่ติดตัวยังคงเดิม)`));
+    }
+    case 'bind': case 'bindcat': case 'unbind': {
+      needDM(); const ar = g.areas[b]; if (!ar) throw new UErr('เลือกพื้นที่ก่อน');
+      const base = i.channel.isThread() ? i.channel.parent : i.channel; const catId = base?.parentId; let note;
+      if (a === 'bind') { g.areaLinks[i.channel.id] = ar.id; note = `🔗 ผูก **${ar.name}** กับ${i.channel.isThread() ? 'เธรด' : 'ห้อง'}นี้แล้ว`; }
+      else if (a === 'bindcat') { if (!catId) throw new UErr('ห้องนี้ไม่ได้อยู่ใน Category'); g.areaLinks[catId] = ar.id; note = `📁 ผูก **${ar.name}** กับ Category <#${catId}> แล้ว`; }
+      else if (g.areaLinks[i.channel.id]) { delete g.areaLinks[i.channel.id]; note = '❌ เลิกผูกพื้นที่ของห้อง/เธรดนี้แล้ว'; }
+      else if (catId && g.areaLinks[catId] === ar.id) { delete g.areaLinks[catId]; note = `❌ เลิกผูก Category <#${catId}> แล้ว`; }
+      else throw new UErr('ที่นี่ไม่ได้ผูกพื้นที่นี้ไว้โดยตรง');
+      save(); logA(g, i, note.replace(/[<>#]/g, '')); return i.update(mgrPanel(g, i, b, false, note));
+    }
+    case 'occ': {
+      needDM(); const ar = g.areas[b]; if (!ar) throw new UErr('เลือกพื้นที่ก่อน'); const occ = occupantsOf(g, ar.id);
+      return i.reply({ content: `👥 **${ar.name}** — ผู้อยู่ในพื้นที่ ${occ.length} ตัว\n${occ.map((o) => `• ${o.npc ? '🎭 ' : ''}**${o.name}**${o.owner ? ` (<@${o.owner}>)` : ''} — ${sevShort(o.ent)}`).join('\n') || 'ไม่มี'}`.slice(0, 1900), flags: EPH, allowedMentions: { parse: [] } });
+    }
+    case 'info': {
+      const r = resolveArea(g, i.channel); if (!r) throw new UErr('ห้อง/เธรดนี้ยังไม่มีพื้นที่');
+      return i.reply({ embeds: [areaEmbed(g, r.area, false)], flags: EPH });
+    }
+    case 'enter': {
+      const t = resolveTok(g, b); if (t.kind === 'a') throw new UErr('เลือกตัวละครหรือ NPC'); if (t.owner !== i.user.id) needDM();
+      const r = resolveArea(g, i.channel); if (!r) throw new UErr('ห้อง/เธรดนี้ยังไม่มีพื้นที่ — ให้ DM ผูกที่ ⚙️ จัดการพื้นที่');
+      const v = envOf(t.ent); const moved = v.areaId && v.areaId !== r.area.id; v.areaId = r.area.id; save();
+      await i.deferUpdate();
+      await postPublic(i, { content: `🚪 **${t.label}** เข้าสู่ **${r.area.name}**${moved ? ' (ย้ายจากพื้นที่เดิม)' : ''}`, embeds: [areaEmbed(g, r.area, false)], allowedMentions: { parse: [] } });
+      return i.editReply(envPanel(g, i, b));
+    }
+    case 'leave': {
+      const t = resolveTok(g, b); if (t.kind === 'a') throw new UErr('เลือกตัวละครหรือ NPC'); if (t.owner !== i.user.id) needDM();
+      const v = envOf(t.ent); if (!v.areaId) throw new UErr('ไม่ได้อยู่ในพื้นที่ใด'); const ar = g.areas[v.areaId]; v.areaId = null; save();
+      const any = ENV_KEYS.some((k) => v[k] > 0);
+      await i.deferUpdate();
+      await postPublic(i, { content: `🚶 **${t.label}** ออกจาก **${ar?.name || 'พื้นที่'}** แล้ว${any ? ' — ระดับผลกระทบที่ติดตัวยังอยู่จนกว่า DM จะลด' : ''}`, allowedMentions: { parse: [] } });
+      return i.editReply(envPanel(g, i, b));
+    }
+    case 'pub': {
+      needDM(); const t = resolveTok(g, b);
+      const e = t.kind === 'a' ? areaEmbed(g, t.ent) : new EmbedBuilder().setColor(0x0ea5e9).setTitle(`🌡️ ผลกระทบของ ${t.label}`).setDescription(`${sevLines(t.ent).join('\n')}\nรวมปรับแต้มเต๋า: **${effMod(t.ent, g) ? `${fmtMod(effMod(t.ent, g))} 🎲` : '0'}**`);
+      await i.deferUpdate(); return postPublic(i, { embeds: [e], allowedMentions: { parse: [] } });
+    }
+    default: return undefined;
+  }
+}
+async function envModal(i, g, a, b) {
+  if (!isDM(i.member, g)) throw new UErr(DMONLY);
+  const f = (k) => i.fields.getTextInputValue(k).trim();
+  const done = (payload) => (i.isFromMessage() ? i.update(payload) : i.reply({ ...payload, flags: EPH }));
+  if (a === 'find') {
+    const q = ikey(f('q')); const c = [];
+    for (const [uid, u] of Object.entries(g.users)) for (const ch of Object.values(u.chars)) c.push({ tok: `c-${uid}-${ch.id}`, n: ikey(ch.name) });
+    for (const n of Object.values(g.npcs)) c.push({ tok: `n-${n.id}`, n: ikey(n.name) });
+    const hit = c.find((x) => x.n === q) || c.find((x) => x.n.includes(q)); if (!hit) throw new UErr('ไม่พบตัวละครหรือ NPC ชื่อนี้');
+    return done(envPanel(g, i, hit.tok));
+  }
+  const name = f('name'); if (!name) throw new UErr('ใส่ชื่อพื้นที่');
+  const apply = (ar) => { ar.name = name.slice(0, 50); ar.type = f('type').slice(0, 100); ar.sensation = f('sensation').slice(0, 1000); ar.description = f('description').slice(0, 1000); };
+  const dup = Object.values(g.areas).find((x) => ikey(x.name) === ikey(name));
+  if (a === 'new') {
+    if (dup) throw new UErr('มีพื้นที่ชื่อนี้แล้ว'); if (Object.keys(g.areas).length >= 50) throw new UErr('มีพื้นที่ได้สูงสุด 50 แห่ง');
+    const ar = { id: newId(), heat: 0, cold: 0, oxy: 0 }; apply(ar); g.areas[ar.id] = ar; save(); logA(g, i, `สร้างพื้นที่ ${ar.name}`);
+    return done(mgrPanel(g, i, ar.id, false, `✅ สร้างพื้นที่ **${ar.name}** แล้ว — กด 🔗 เพื่อผูกกับห้อง/เธรดนี้`));
+  }
+  if (a === 'edit') {
+    const ar = g.areas[b]; if (!ar) throw new UErr('ไม่พบพื้นที่นี้แล้ว'); if (dup && dup.id !== ar.id) throw new UErr('มีพื้นที่ชื่อนี้แล้ว');
+    apply(ar); save(); logA(g, i, `แก้พื้นที่ ${ar.name}`); return done(mgrPanel(g, i, ar.id, false, `✅ แก้ไข **${ar.name}** แล้ว`));
+  }
+  return undefined;
 }
 COMMANDS.push({
   name: 'envi', module: 'environment',
+  build() { return new SlashCommandBuilder().setName('envi').setDescription('เปิดแผงสภาพแวดล้อม: ระดับความร้อน / ความหนาว / ออกซิเจน (เห็นคนเดียว)'); },
+  async run(i, g) {
+    if (!isDM(i.member, g) && !activeChar(g, i.user.id)) throw new UErr('ยังไม่มีตัวละคร — สร้างด้วย /character (option: create)');
+    return i.reply({ ...envPanel(g, i, null), flags: EPH });
+  },
+});
+
+// ---------- คีย์เวิร์ด: แอดมินแท็กผู้เล่น แล้วตามด้วย +hp -hp =hp ... (คั่นหลายอันด้วย ,) ----------
+const KW_BASE = new Set(['hp', 'maxhp', 'gold', 'xp', 'heat', 'cold', 'oxy', 'status']);
+const KW_RE = /^([+\-=])\s*([\p{L}\p{M}\p{N}_]+)(?:\s+(\S+))?$/u;
+const kwSeen = new Map();
+const kwKind = (g, name) => { const k = ikey(name); return KW_BASE.has(k) ? 'base' : g.keywords[k] ? 'macro' : g.effects[k] ? 'status' : null; };
+function parseTokens(g, body, allowMacro = true) {
+  const toks = []; let known = false; let error = null;
+  for (const raw of body.split(/[,，、]/).map((x) => x.trim()).filter(Boolean)) {
+    const m = raw.match(KW_RE);
+    if (!m) {
+      const h = raw.match(/^([+\-=])\s*([\p{L}\p{M}\p{N}_]+)/u); // ขึ้นต้นเหมือนคีย์เวิร์ดที่รู้จักแต่รูปแบบผิด → แจ้งเตือน (ไม่เมินเงียบ)
+      if (h && kwKind(g, h[2])) known = true;
+      error ||= `รูปแบบไม่ถูก "${raw}" — ต้องเป็น +hp 5 / -hp 2d4 / =hp 10 และห้ามมีข้อความต่อท้ายค่า`; continue;
+    }
+    const kind = kwKind(g, m[2]);
+    if (!kind) { toks.push({ unknown: m[2] }); continue; }
+    if (kind === 'macro' && !allowMacro) { error ||= `ห้ามเรียกคีย์เวิร์ดซ้อนกัน ("${m[2]}")`; continue; }
+    known = true; toks.push({ sign: m[1], name: m[2], value: m[3] ?? null, kind });
+  }
+  if (known) { const u = toks.find((t) => t.unknown); if (u) error ||= `ไม่รู้จักคีย์เวิร์ด "${u.unknown}" (ดู /keyword option: list)`; }
+  return { toks: toks.filter((t) => !t.unknown), known, error };
+}
+function expandTokens(g, toks) {
+  const out = [];
+  for (const t of toks) {
+    if (t.kind !== 'macro') { out.push(t); continue; }
+    if (t.sign !== '+') throw new UErr(`เรียกคีย์เวิร์ด "${t.name}" ด้วย + เช่น +${t.name}`);
+    const r = parseTokens(g, g.keywords[ikey(t.name)].actions, false);
+    if (r.error) throw new UErr(`คีย์เวิร์ด "${t.name}" ผิดรูปแบบ: ${r.error}`);
+    out.push(...r.toks);
+  }
+  return out;
+}
+function applyKwOp(g, ent, op) {
+  const F = g.settings.features; const { sign, name, value } = op; const key = ikey(name);
+  const need = (ok, nm) => { if (!ok) throw new UErr(`ระบบ${nm}ถูกปิดอยู่`); };
+  const amount = () => { if (value == null) throw new UErr('ต้องมีค่า เช่น 5 หรือ 2d6'); return evalFormula(value, { g, char: ent }).total; };
+  const calc = (cur, v) => (sign === '+' ? cur + v : sign === '-' ? cur - v : v);
+  if (key === 'hp') { need(F.hp, ' HP '); const b = ent.hp; ent.hp = clamp(calc(b, amount()), 0, ent.maxhp); return `❤️ HP ${b}→${ent.hp}/${ent.maxhp}`; }
+  if (key === 'maxhp') { need(F.hp, ' HP '); const b = ent.maxhp; ent.maxhp = Math.max(1, calc(b, amount())); ent.hp = Math.min(ent.hp, ent.maxhp); return `❤️ HP สูงสุด ${b}→${ent.maxhp}`; }
+  if (key === 'gold') { need(F.money, 'เงิน'); const b = ent.gold; ent.gold = Math.max(0, calc(b, amount())); return `🪙 ${b}→${ent.gold}`; }
+  if (key === 'xp') {
+    need(F.level, 'เลเวล'); const v = amount(); const lv = ent.level;
+    if (sign === '+') addXp(g, ent, v); else ent.xp = Math.max(0, sign === '-' ? ent.xp - v : v);
+    return `⭐ EXP ${sign}${v}${ent.level > lv ? ` · 🎉 Lv${ent.level}` : ''}`;
+  }
+  if (ENVK[key]) {
+    const v = envOf(ent); const b = v[key]; let n;
+    if (sign === '=') { if (value == null) throw new UErr('=' + name + ' ต้องมีระดับ 0–4'); n = Number(value); } else n = b + (sign === '+' ? 1 : -1) * (value == null ? 1 : Number(value));
+    if (!Number.isInteger(n)) throw new UErr('ระดับต้องเป็นจำนวนเต็ม');
+    v[key] = clamp(n, 0, 4); return `${ENVK[key].icon} ${ENVK[key].name} L${b}→L${v[key]}`;
+  }
+  if (key === 'status') { if (sign !== '-') throw new UErr('ใช้ได้เฉพาะ -status (ล้างสถานะทั้งหมด)'); ent.effects = []; return '💚 ล้างสถานะทั้งหมด'; }
+  if (op.kind === 'status') {
+    if (sign === '=') throw new UErr('สถานะใช้ได้เฉพาะ + (ใส่) หรือ - (ลบ)');
+    if (sign === '+') { const turns = value == null ? null : Number(value); if (turns !== null && !Number.isInteger(turns)) throw new UErr('ค่าหลังชื่อสถานะคือจำนวนเทิร์น'); const e = addEffect(g, ent, name, null, turns, null); return `🩸 +${e.name}${e.turns != null ? `(${e.turns})` : ''}`; }
+    const e = removeEffect(ent, name); if (!e) throw new UErr(`ไม่ได้ติด ${name}`); return `💚 −${e.name}`;
+  }
+  throw new UErr('ไม่รู้จักคีย์เวิร์ด');
+}
+// คืน { lines, errors } ถ้าข้อความนี้เป็นคีย์เวิร์ดของแอดมิน มิฉะนั้นคืน null (ทำครั้งเดียวต่อข้อความ)
+async function runKeywords(msg, g, text) {
+  if (!g.settings.modules.keyword || !msg.member || !isDM(msg.member, g)) return null;
+  if (!/<@!?\d+>/.test(text) || kwSeen.has(msg.id)) return null;
+  let pending = []; const groups = []; const errors = [];
+  for (const p of text.split(/(<@!?\d+>)/)) {
+    const m = p.match(/^<@!?(\d+)>$/);
+    if (m) { pending.push(m[1]); continue; }
+    const body = p.trim(); if (!body || !pending.length) continue;
+    const r = parseTokens(g, body);
+    if (r.known) { if (r.error) errors.push(r.error); else groups.push({ uids: [...new Set(pending)], toks: r.toks }); }
+    pending = [];
+  }
+  if (!groups.length && !errors.length) return null;
+  kwSeen.set(msg.id, Date.now()); for (const [k, t] of kwSeen) if (Date.now() - t > 600000) kwSeen.delete(k);
+  const lines = [];
+  for (const gr of groups) {
+    let ops; try { ops = expandTokens(g, gr.toks); } catch (e) { if (e instanceof UErr) { errors.push(e.message); continue; } throw e; }
+    for (const uid of gr.uids.slice(0, 10)) {
+      const ent = activeChar(g, uid); if (!ent) { errors.push(`<@${uid}> ยังไม่มีตัวละคร`); continue; }
+      ent.effects ||= []; const out = [];
+      for (const op of ops) { try { out.push(applyKwOp(g, ent, op)); } catch (e) { if (e instanceof UErr) out.push(`⚠️ ${op.sign}${op.name}: ${e.message}`); else throw e; } }
+      lines.push(`✅ ${ent.name} — ${out.join(' · ')}`);
+    }
+  }
+  save(); return { lines, errors };
+}
+async function postKeywordResult(msg, kw) {
+  const text = [...kw.lines, ...kw.errors.map((e) => `⚠️ ${e}`)].join('\n').slice(0, 1800);
+  const m = await msg.reply({ content: text, allowedMentions: { parse: [], repliedUser: false } }).catch(() => null);
+  if (m && !kw.lines.length) setTimeout(() => m.delete().catch(() => {}), 15000);
+}
+COMMANDS.push({
+  name: 'keyword', module: 'keyword',
   build() {
-    const tgt = (s) => s.addUserOption((o) => o.setName('user').setDescription('(DM) ผู้เล่นเป้าหมาย — ไม่ใส่ = ตัวละครของคุณเอง'))
-      .addStringOption((o) => o.setName('npc').setDescription('(DM) NPC เป้าหมาย').setAutocomplete(true));
-    const stressOpt = (o) => o.setName('stress').setDescription('ชนิดผลกระทบ').addChoices(
-      { name: 'Heat Stress — ความร้อน', value: 'heat' }, { name: 'Cold Stress — ความหนาว', value: 'cold' }, { name: 'Oxygen Deprivation — ขาดออกซิเจน', value: 'oxy' });
-    const areaOpt = (o) => o.setName('area').setDescription('ชื่อพื้นที่').setAutocomplete(true);
-    const dmgOpt = (o) => o.setName('damage').setDescription('ลด HP ไปพร้อมกัน เช่น 2 หรือ 1d4 (ไม่บังคับ)');
-    const chanOpt = (o) => o.setName('channel').setDescription('Category / ช่อง / เธรด (ไม่ใส่ = ที่ที่คุณพิมพ์อยู่)')
-      .addChannelTypes(ChannelType.GuildCategory, ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.PublicThread, ChannelType.PrivateThread, ChannelType.AnnouncementThread, ChannelType.GuildForum);
-    const fields = (s) => s.addStringOption((o) => o.setName('name').setDescription('ชื่อพื้นที่').setMaxLength(50))
-      .addNumberOption((o) => o.setName('temperature').setDescription('อุณหภูมิ (°C)').setMinValue(-273).setMaxValue(10000))
-      .addNumberOption((o) => o.setName('oxygen').setDescription('ออกซิเจนในอากาศ (%) — อากาศปกติ ≈ 20.9').setMinValue(0).setMaxValue(100))
-      .addNumberOption((o) => o.setName('humidity').setDescription('ความชื้น (%)').setMinValue(0).setMaxValue(100))
-      .addNumberOption((o) => o.setName('pressure').setDescription('ความดันบรรยากาศ (kPa) — ปกติ ≈ 101').setMinValue(0).setMaxValue(100000))
-      .addStringOption((o) => o.setName('type').setDescription('ประเภทสภาพแวดล้อม เช่น ถ้ำ ทะเลทราย ขั้วโลก (ใส่ - เพื่อลบ)').setMaxLength(100))
-      .addStringOption((o) => o.setName('description').setDescription('คำอธิบายพื้นที่ (ใส่ - เพื่อลบ)').setMaxLength(1000))
-      .addStringOption((o) => o.setName('sensation').setDescription('คำบรรยายความรู้สึกเมื่ออยู่ในพื้นที่ (ใส่ - เพื่อลบ)').setMaxLength(1000));
-    return new SlashCommandBuilder().setName('envi').setDescription('สภาพแวดล้อม: อุณหภูมิ ความร้อน–หนาว ออกซิเจน')
-      .addSubcommand((s) => tgt(s.setName('enter').setDescription('เข้าร่วมพื้นที่ของห้อง/เธรดปัจจุบัน (ต้องทำก่อนถึงจะได้รับผลกระทบ)')))
-      .addSubcommand((s) => tgt(s.setName('leave').setDescription('ออกจากพื้นที่ปัจจุบัน')))
-      .addSubcommand((s) => tgt(s.setName('status').setDescription('ดูสภาพแวดล้อมและผลกระทบปัจจุบันของตัวละคร')))
-      .addSubcommand((s) => s.setName('info').setDescription('ดูรายละเอียดพื้นที่ (ไม่ใส่ area = พื้นที่ของห้องนี้)').addStringOption(areaOpt))
-      .addSubcommand((s) => tgt(s.setName('severity').setDescription('ตรวจระดับผลกระทบ (Heat / Cold / Oxygen) ของตัวละคร')))
-      .addSubcommand((s) => tgt(s.setName('increase').setDescription('(DM) เพิ่มระดับผลกระทบ'))
-        .addStringOption(stressOpt).addIntegerOption((o) => o.setName('amount').setDescription('เพิ่ม/ลดกี่ระดับ (ค่าเริ่มต้น 1)').setMinValue(1).setMaxValue(4)).addStringOption(dmgOpt))
-      .addSubcommand((s) => tgt(s.setName('decrease').setDescription('(DM) ลดระดับผลกระทบ'))
-        .addStringOption(stressOpt).addIntegerOption((o) => o.setName('amount').setDescription('เพิ่ม/ลดกี่ระดับ (ค่าเริ่มต้น 1)').setMinValue(1).setMaxValue(4)))
-      .addSubcommand((s) => tgt(s.setName('set-severity').setDescription('(DM) กำหนดระดับผลกระทบโดยตรง (0–4)'))
-        .addStringOption(stressOpt).addIntegerOption((o) => o.setName('level').setDescription('ระดับ 0=Normal 1=Mild 2=Moderate(-1) 3=Severe(-2) 4=Critical(-3)').setMinValue(0).setMaxValue(4)).addStringOption(dmgOpt))
-      .addSubcommand((s) => tgt(s.setName('reset').setDescription('(DM) รีเซ็ตระดับผลกระทบ (ไม่ใส่ stress = ล้างทุกชนิด)')).addStringOption(stressOpt))
-      .addSubcommand((s) => fields(s.setName('create').setDescription('(DM) สร้างพื้นที่ใหม่')).addChannelOption(chanOpt))
-      .addSubcommand((s) => fields(s.setName('edit').setDescription('(DM) แก้ไขข้อมูลพื้นที่').addStringOption(areaOpt)))
-      .addSubcommand((s) => s.setName('delete').setDescription('(DM) ลบพื้นที่ (ตัวละครในพื้นที่จะถูกนำออก)').addStringOption(areaOpt)
-        .addBooleanOption((o) => o.setName('confirm').setDescription('ยืนยันการลบ (เลือก True)')))
-      .addSubcommand((s) => s.setName('set').setDescription('(DM) กำหนดอุณหภูมิและออกซิเจนของพื้นที่').addStringOption(areaOpt)
-        .addNumberOption((o) => o.setName('temperature').setDescription('อุณหภูมิ (°C)').setMinValue(-273).setMaxValue(10000))
-        .addNumberOption((o) => o.setName('oxygen').setDescription('ออกซิเจนในอากาศ (%) — อากาศปกติ ≈ 20.9').setMinValue(0).setMaxValue(100)))
-      .addSubcommand((s) => s.setName('sensation').setDescription('(DM) กำหนดคำบรรยายความรู้สึกของพื้นที่').addStringOption(areaOpt)
-        .addStringOption((o) => o.setName('sensation').setDescription('คำบรรยายความรู้สึกเมื่ออยู่ในพื้นที่ (ใส่ - เพื่อลบ)').setMaxLength(1000)))
-      .addSubcommand((s) => s.setName('assign').setDescription('(DM) ผูกพื้นที่เข้ากับ Category / ช่อง / เธรด').addStringOption(areaOpt).addChannelOption(chanOpt))
-      .addSubcommand((s) => s.setName('unassign').setDescription('(DM) ยกเลิกการผูกพื้นที่ของ Category / ช่อง / เธรด').addChannelOption(chanOpt))
-      .addSubcommand((s) => s.setName('occupants').setDescription('(DM) ดูตัวละครที่อยู่ในพื้นที่ (ไม่ใส่ area = พื้นที่ของห้องนี้)').addStringOption(areaOpt))
-      .addSubcommand((s) => s.setName('list').setDescription('ดูรายการพื้นที่ทั้งหมดและห้องที่ผูกไว้'));
+    return new SlashCommandBuilder().setName('keyword').setDescription('(DM) คีย์เวิร์ดสำหรับผู้เล่น: แท็กผู้เล่นแล้วตามด้วย +hp -hp =hp ...')
+      .addSubcommand((sc) => sc.setName('help').setDescription('วิธีใช้คีย์เวิร์ดและตัวอย่าง'))
+      .addSubcommand((sc) => sc.setName('list').setDescription('ดูคีย์เวิร์ดทั้งหมด'))
+      .addSubcommand((sc) => sc.setName('add').setDescription('บันทึกคีย์เวิร์ดใหม่ (ชุดคำสั่งลัด)')
+        .addStringOption((o) => o.setName('kwname').setDescription('ชื่อคีย์เวิร์ด เช่น โดนดาบ (ไม่เกิน 20 ตัว)').setMaxLength(20).setAutocomplete(true))
+        .addStringOption((o) => o.setName('actions').setDescription('สิ่งที่ทำ เช่น -hp 1d8, +พิษ 3').setMaxLength(300)))
+      .addSubcommand((sc) => sc.setName('remove').setDescription('ลบคีย์เวิร์ดที่บันทึกไว้').addStringOption((o) => o.setName('kwname').setDescription('ชื่อคีย์เวิร์ด').setAutocomplete(true)));
   },
   async run(i, g) {
-    const sub = i.options.getSubcommand(); const dm = isDM(i.member, g);
-    if (ENV_DM.has(sub) && !dm) throw new UErr(DMONLY);
-    const stressKey = () => { const k = i.options.getString('stress', true); if (!ENVK[k]) throw new UErr('เลือกชนิดผลกระทบ: heat / cold / oxy'); return k; };
-    const post = (text, ent) => { const h = headerOf(g, ent); return i.reply({ content: `${text}${h ? `\n${h}` : ''}`, allowedMentions: { parse: [] } }); };
-    const areaOrHere = () => {
-      const nm = i.options.getString('area'); if (nm) return needArea(g, nm);
-      const r = resolveArea(g, i.channel); if (!r) throw new UErr('ห้อง/เธรดนี้ยังไม่มีพื้นที่ — ระบุ area หรือให้ DM ผูกด้วย /envi option: assign'); return r.area;
-    };
+    if (!isDM(i.member, g)) throw new UErr(DMONLY);
+    const sub = i.options.getSubcommand();
+    if (sub === 'help') {
+      return reply(i, [
+        '**🔖 วิธีใช้คีย์เวิร์ด (เฉพาะ DM/แอดมิน)**',
+        'แท็กผู้เล่น แล้วตามด้วยคีย์เวิร์ด คั่นหลายอันด้วย `,` (ตัวพิมพ์เล็ก/ใหญ่ไม่สำคัญ)',
+        '`@Ria +hp 5, -gold 10` · `@Ria =hp 12` · `@A @B -hp 2d4`',
+        '**พื้นฐาน:** `hp` `maxhp` `gold` `xp` (ใช้ + − =) · `heat` `cold` `oxy` ระดับ 0–4 (`+heat` = เพิ่ม 1, `=oxy 0`) · `-status` = ล้างสถานะทั้งหมด',
+        '**สถานะ:** ที่ตั้งไว้ด้วย /status (option: define) เช่น `+พิษ 3` (ติด 3 เทิร์น) · `-พิษ`',
+        '**คีย์เวิร์ดที่บันทึกเอง:** เรียกด้วย + เช่น `@Ria +โดนดาบ` (สร้างด้วย /keyword option: add)',
+        'ค่าเป็นตัวเลขหรือลูกเต๋าได้ (`2d6`, `1d8+2`) และห้ามมีข้อความต่อท้ายค่า ถ้าพิมพ์ในช่อง Auto Say ผลจะแนบเป็นบรรทัดเล็กท้ายข้อความที่โพสต์',
+      ].join('\n'));
+    }
     if (sub === 'list') {
-      const l = Object.values(g.areas).map((a) => { const lk = areaLinksOf(g, a); return `🌡️ **${a.name}** — ${a.temperature ?? '–'}°C · O₂ ${a.oxygen ?? '–'}%${lk.length ? ` · ${lk.join(', ')}` : ' · (ยังไม่ผูกกับห้อง)'}`; });
-      return i.reply({ content: (l.join('\n') || 'ยังไม่มีพื้นที่ (DM สร้างด้วย /envi option: create)').slice(0, 1900), flags: EPH });
+      const l = Object.values(g.keywords).map((k) => `• **+${k.name}** → \`${k.actions}\``);
+      const st = Object.values(g.effects).map((x) => `+${x.name}`);
+      return reply(i, `**พื้นฐาน:** ${[...KW_BASE].join(', ')}\n**สถานะ (/status define):** ${st.join(', ') || '—'}\n**ที่บันทึกเอง:**\n${l.join('\n') || '—'}`.slice(0, 1900));
     }
+    const name = (i.options.getString('kwname', true) || '').trim();
+    if (sub === 'remove') {
+      const k = ikey(name); if (!g.keywords[k]) throw new UErr('ไม่พบคีย์เวิร์ดนี้'); const n = g.keywords[k].name; delete g.keywords[k]; logA(g, i, `ลบคีย์เวิร์ด ${n}`);
+      return reply(i, `🗑️ ลบคีย์เวิร์ด **${n}** แล้ว`);
+    }
+    if (!/^[\p{L}\p{M}\p{N}_]{1,20}$/u.test(name)) throw new UErr('ชื่อคีย์เวิร์ดใช้ได้เฉพาะตัวอักษร/ตัวเลข/_ ไม่เกิน 20 ตัว');
+    if (KW_BASE.has(ikey(name)) || g.effects[ikey(name)]) throw new UErr('ชื่อนี้ซ้ำกับคีย์เวิร์ดพื้นฐานหรือสถานะที่มีอยู่');
+    const actions = i.options.getString('actions', true).trim(); const r = parseTokens(g, actions, false);
+    if (r.error || !r.known || r.toks.length !== actions.split(/[,，、]/).filter((x) => x.trim()).length) throw new UErr(r.error || 'actions ต้องเป็นคีย์เวิร์ดที่รู้จักคั่นด้วย , เช่น -hp 1d8, +พิษ 3');
+    g.keywords[ikey(name)] = { name, actions }; logA(g, i, `บันทึกคีย์เวิร์ด ${name}`);
+    return reply(i, `✅ บันทึกคีย์เวิร์ด **+${name}** = \`${actions}\` — ใช้ได้เลย เช่น \`@ผู้เล่น +${name}\``);
+  },
+});
+
+// ---------- /qte (มินิเกม Quick Time Event: เรียงลูกศร) ----------
+const qtes = new Map();
+const QTE_SPEED = Number(process.env.QTE_SPEED) || 1; // ใช้เร่งเวลาตอนทดสอบเท่านั้น
+const qsleep = (ms) => new Promise((r) => setTimeout(r, ms / QTE_SPEED));
+const QDIR = { L: '⬅️', U: '⬆️', D: '⬇️', R: '➡️' };
+const QOPP = { L: 'R', R: 'L', U: 'D', D: 'U' }; const QCW = { L: 'U', U: 'R', R: 'D', D: 'L' };
+const QCCW = Object.fromEntries(Object.entries(QCW).map(([k, v]) => [v, k]));
+const arrowsText = (a) => a.map((x) => QDIR[x]).join('');
+function makePuzzle(len) {
+  for (;;) {
+    const seq = Array.from({ length: len }, () => 'LUDR'[Math.floor(Math.random() * 4)]); const S = arrowsText(seq);
+    const kind = ['opp', 'even', 'odd', 'rev', 'cw', 'ccw'][Math.floor(Math.random() * 6)]; let ans; let text;
+    if (kind === 'opp') { ans = seq.map((x) => QOPP[x]); text = `จงสลับ ${S} ในทิศทางตรงกันข้าม`; }
+    else if (kind === 'even') { ans = seq.map((x, k) => (k % 2 === 1 ? QOPP[x] : x)); text = `จงเปลี่ยนทิศทางตรงข้ามเป็นตำแหน่งที่ลงเลขคู่ของ ${S}`; }
+    else if (kind === 'odd') { ans = seq.map((x, k) => (k % 2 === 0 ? QOPP[x] : x)); text = `จงเปลี่ยนทิศทางตรงข้ามเป็นตำแหน่งที่ลงเลขคี่ของ ${S}`; }
+    else if (kind === 'rev') { ans = [...seq].reverse(); text = `จงเรียงลำดับใหม่จากหลังไปหน้าของ ${S}`; }
+    else if (kind === 'cw') { ans = seq.map((x) => QCW[x]); text = `จงวนรอบลูกศรไปตามเข็มนาฬิกา 1 รอบ ของ ${S}`; }
+    else { ans = seq.map((x) => QCCW[x]); text = `จงวนรอบลูกศรทวนเข็มนาฬิกา 1 รอบ ของ ${S}`; }
+    if (ans.join('') !== seq.join('')) return { kind, seq, ans, text };
+  }
+}
+const QMAP = { '⬅': 'L', '←': 'L', '<': 'L', '⬆': 'U', '↑': 'U', '^': 'U', '⬇': 'D', '↓': 'D', v: 'D', '➡': 'R', '→': 'R', '>': 'R' };
+const QWORDS = { ซ้าย: 'L', left: 'L', ขึ้น: 'U', บน: 'U', up: 'U', ลง: 'D', ล่าง: 'D', down: 'D', ขวา: 'R', right: 'R' };
+function parseArrows(text) {
+  const t = String(text).toLowerCase().replace(/:arrow_left:/g, '⬅').replace(/:arrow_up:/g, '⬆').replace(/:arrow_down:/g, '⬇').replace(/:arrow_right:/g, '➡').replace(/\uFE0F/g, '').trim();
+  const out = [];
+  for (const tok of t.split(/[\s,]+/).filter(Boolean)) {
+    if (QWORDS[tok]) { out.push(QWORDS[tok]); continue; }
+    for (const ch of tok) { const d = QMAP[ch]; if (!d) return null; out.push(d); }
+  }
+  return out.length ? out : null;
+}
+function qteLobby(game) {
+  const ps = [...game.players.entries()]; const ready = ps.filter(([, v]) => v.ready).length;
+  const e = new EmbedBuilder().setColor(0x8b5cf6).setTitle(`🎮 QTE — ${game.title}`).setDescription(
+    `${game.note ? `${game.note}\n\n` : ''}เกม: **เรียงลูกศร** · ${game.rounds} รอบ · ${game.time} วินาที/รอบ · ลูกศร ${game.length} ตัว · ตอบได้ ${game.tries} ครั้ง/รอบ\n`
+    + 'กด 🙋 เข้าร่วม (หรือพิมพ์ `/qte` option `join`) แล้วกด ✅ เมื่อพร้อม — DM จะเป็นคนกดเริ่ม')
+    .addFields({ name: `ผู้เข้าร่วม ${ps.length} คน · พร้อมแล้ว ${ready}`, value: ps.length ? ps.map(([id, v]) => `${v.ready ? '✅' : '⏳'} <@${id}>`).join('\n').slice(0, 1000) : 'ยังไม่มีใครเข้าร่วม' });
+  return { embeds: [e], components: [
+    new ActionRowBuilder().addComponents(evBtn('qt:join', 'เข้าร่วม', '🙋', ButtonStyle.Primary), evBtn('qt:ready', 'เตรียมพร้อม / ยกเลิกพร้อม', '✅', ButtonStyle.Success), evBtn('qt:leave', 'ออก', '🚪')),
+    new ActionRowBuilder().addComponents(evBtn('qt:remind', 'ถามความพร้อม (DM)', '📣'), evBtn('qt:start', 'เริ่ม (DM)', '▶️', ButtonStyle.Danger), evBtn('qt:cancel', 'ยกเลิก (DM)', '❌')),
+  ] };
+}
+const qteLoading = (game, bar) => new EmbedBuilder().setColor(0xf59e0b).setTitle(`⏳ LOADING QTE  ${bar}`).setDescription([
+  '**📖 วิธีเล่น: เรียงลูกศร**',
+  '1️⃣ บอทประกาศโจทย์ลูกศร เช่น "จงสลับ ➡️⬇️ ในทิศทางตรงกันข้าม" โจทย์ไม่ซ้ำกันแต่ละรอบ',
+  '2️⃣ คิดผลลัพธ์ แล้วพิมพ์ **ลูกศรเรียงต่อกัน** ลงแชทให้เร็วที่สุด เช่น ⬅️⬆️',
+  `3️⃣ ตอบได้ ${game.tries} ครั้งต่อรอบ — ถูกบอทติ๊ก ✅ ผิดติ๊ก ❌ (พิมพ์ ⬅️⬆️⬇️➡️ หรือ ← ↑ ↓ → หรือคำว่า ซ้าย ขึ้น ลง ขวา ก็ได้)`,
+  `4️⃣ มี ${game.rounds} รอบ รอบละ ${game.time} วินาที บอทจะนับถอยหลังในแชท`,
+  '5️⃣ จบเกมบอทสรุปว่าใครผ่าน (ถูกทุกรอบ) พร้อมแท็กชื่อ',
+  '', 'เตรียมตัวให้พร้อม... เกมกำลังจะเริ่ม!']).setFooter({ text: `ผู้เล่น ${game.players.size} คน` });
+const qteAllDone = (game, rd) => [...game.players.keys()].every((u) => { const r = rd.tries.get(u); return r && (r.ok || r.n >= game.tries); });
+async function runQte(game, ch) {
+  const names = (ids) => ids.map((u) => `<@${u}>`).join(' ') || '—';
+  try {
+    game.phase = 'loading';
+    for (let n = 0; n <= 5; n++) {
+      if (game.cancelled) return;
+      await game.lobbyMsg.edit({ content: '', embeds: [qteLoading(game, `${'▰'.repeat(n)}${'▱'.repeat(5 - n)}`)], components: [] }).catch(() => {});
+      await qsleep(2000);
+    }
+    for (const c of ['# 3', '# 2', '# 1']) { if (game.cancelled) return; await ch.send(c).catch(() => {}); await qsleep(1000); }
+    if (game.cancelled) return;
+    await ch.send('# 🚀 GO!').catch(() => {});
+    for (let r = 1; r <= game.rounds; r++) {
+      if (game.cancelled) return;
+      const puzzle = makePuzzle(game.length); const rd = { n: r, puzzle, startedAt: Date.now(), tries: new Map() };
+      game.round = rd; game.phase = 'play';
+      await ch.send({ content: `**🎯 รอบ ${r}/${game.rounds}** · ⏱️ ${game.time} วินาที\n## ${puzzle.text}\nพิมพ์คำตอบเป็นลูกศรเรียงต่อกันลงแชทเลย!`, allowedMentions: { parse: [] } }).catch(() => {});
+      const end = rd.startedAt + game.time * 1000; const posted = new Set();
+      while (Date.now() < end && !game.cancelled && !qteAllDone(game, rd)) {
+        const left = Math.ceil((end - Date.now()) / 1000);
+        for (const m of [30, 20, 10, 5, 4, 3, 2, 1]) if (m < game.time && left <= m && !posted.has(m)) { posted.add(m); await ch.send(`⏳ **${m}**`).catch(() => {}); }
+        await qsleep(250);
+      }
+      if (game.cancelled) return;
+      game.phase = 'between';
+      for (const u of game.players.keys()) { const t = rd.tries.get(u); (game.scores.get(u) || game.scores.set(u, []).get(u)).push({ ok: !!t?.ok, t: t?.t ?? null }); }
+      const okIds = [...game.players.keys()].filter((u) => rd.tries.get(u)?.ok); const noIds = [...game.players.keys()].filter((u) => !rd.tries.get(u)?.ok);
+      await ch.send({ content: `⏰ ${qteAllDone(game, rd) ? 'ทุกคนตอบครบแล้ว' : 'หมดเวลา!'}${game.rounds > 1 ? `\n**รอบ ${r}** — ✅ ${names(okIds)}  ❌ ${names(noIds)}` : ''}`, allowedMentions: { parse: [] } }).catch(() => {});
+      await qsleep(1500);
+    }
+    const rows = [...game.players.keys()].map((u) => { const res = game.scores.get(u) || []; return { u, res, pass: res.length === game.rounds && res.every((x) => x.ok), ok: res.filter((x) => x.ok).length, time: res.reduce((a, x) => a + (x.t || 0), 0) }; });
+    const pass = rows.filter((x) => x.pass).sort((a, b) => a.time - b.time); const fail = rows.filter((x) => !x.pass);
+    const e = new EmbedBuilder().setColor(pass.length ? 0x22c55e : 0xef4444).setTitle('🏁 สรุปผล QTE')
+      .addFields({ name: `✅ ผ่าน (${pass.length})`, value: pass.map((x, k) => `${k + 1}. <@${x.u}> — ${(x.time / 1000).toFixed(1)} วิ`).join('\n').slice(0, 1000) || 'ไม่มี' },
+        { name: `❌ ไม่ผ่าน (${fail.length})`, value: fail.map((x) => `<@${x.u}> — ถูก ${x.ok}/${game.rounds} รอบ`).join('\n').slice(0, 1000) || 'ไม่มี' });
+    await ch.send({ content: `🏁 สรุปผล QTE — ผ่าน: ${names(pass.map((x) => x.u))} | ไม่ผ่าน: ${names(fail.map((x) => x.u))}`, embeds: [e], allowedMentions: { users: [...game.players.keys()] } }).catch(() => {});
+    await game.lobbyMsg.edit({ content: '', embeds: [new EmbedBuilder().setColor(0x6b7280).setTitle(`🎮 QTE — ${game.title} (จบแล้ว)`)], components: [] }).catch(() => {});
+  } finally { game.phase = 'done'; if (qtes.get(game.channelId) === game) qtes.delete(game.channelId); }
+}
+async function qteAnswer(msg, game) {
+  const rd = game.round; if (!rd || game.phase !== 'play') return;
+  const rec = rd.tries.get(msg.author.id) || { n: 0, ok: false, t: null };
+  if (rec.ok || rec.n >= game.tries) return;
+  const ans = parseArrows(msg.content || ''); if (!ans) return;
+  rec.n += 1; const ok = ans.join('') === rd.puzzle.ans.join('');
+  if (ok) { rec.ok = true; rec.t = Date.now() - rd.startedAt; }
+  rd.tries.set(msg.author.id, rec);
+  await msg.react(ok ? '✅' : '❌').catch(() => {});
+}
+function qteRemind(game, ch) {
+  const wait = [...game.players.entries()].filter(([, v]) => !v.ready).map(([id]) => `<@${id}>`);
+  return ch.send({ content: `📣 **เช็คความพร้อม QTE!** ${wait.length ? `ยังไม่พร้อม: ${wait.join(' ')} — กดปุ่ม ✅ ได้เลย` : 'ทุกคนพร้อมแล้ว 🎉 รอ DM กดเริ่ม'}`, allowedMentions: { users: [...game.players.keys()] } });
+}
+function qteLobbyFor(i, g) {
+  const game = qtes.get(i.channelId); if (!game || game.phase !== 'lobby') throw new UErr('ช่องนี้ไม่มี QTE ที่เปิดรับอยู่ (DM ประกาศด้วย /qte option: create)');
+  return game;
+}
+async function qteComponent(i, g, a) {
+  const game = qteLobbyFor(i, g); const dm = isDM(i.member, g); const uid = i.user.id;
+  const needDM = () => { if (!dm) throw new UErr(DMONLY); };
+  if (a === 'join') { if (!game.players.has(uid)) { if (game.players.size >= 30) throw new UErr('เต็มแล้ว (สูงสุด 30 คน)'); game.players.set(uid, { ready: false }); } return i.update(qteLobby(game)); }
+  if (a === 'leave') { game.players.delete(uid); return i.update(qteLobby(game)); }
+  if (a === 'ready') { const p = game.players.get(uid); if (!p) throw new UErr('กด 🙋 เข้าร่วมก่อน'); p.ready = !p.ready; return i.update(qteLobby(game)); }
+  if (a === 'remind') { needDM(); await i.deferUpdate(); return qteRemind(game, i.channel); }
+  if (a === 'start') { needDM(); if (!game.players.size) throw new UErr('ยังไม่มีผู้เข้าร่วม'); await i.deferUpdate(); runQte(game, i.channel).catch((e) => { lastError = { t: Date.now(), where: 'qte', msg: String(e?.message || e) }; console.error(e); }); return undefined; }
+  if (a === 'cancel') { needDM(); game.cancelled = true; qtes.delete(game.channelId); return i.update({ content: '', embeds: [new EmbedBuilder().setColor(0x6b7280).setTitle('❌ ยกเลิก QTE แล้ว')], components: [] }); }
+  return undefined;
+}
+COMMANDS.push({
+  name: 'qte', module: 'qte',
+  build() {
+    return new SlashCommandBuilder().setName('qte').setDescription('มินิเกม QTE: ประกาศ เข้าร่วม เตรียมพร้อม เริ่ม (คล้าย /combat)')
+      .addSubcommand((sc) => sc.setName('create').setDescription('(DM) ประกาศ QTE ในช่องนี้ แล้วให้ผู้เล่นกดเข้าร่วม')
+        .addStringOption((o) => o.setName('game').setDescription('เกม').addChoices({ name: 'เรียงลูกศร (พิมพ์ลูกศรตอบ)', value: 'arrows' }))
+        .addIntegerOption((o) => o.setName('time').setDescription('เวลาต่อรอบ (วินาที) ค่าเริ่มต้น 15').setMinValue(5).setMaxValue(120))
+        .addIntegerOption((o) => o.setName('rounds').setDescription('จำนวนรอบ ค่าเริ่มต้น 1').setMinValue(1).setMaxValue(5))
+        .addIntegerOption((o) => o.setName('length').setDescription('จำนวนลูกศรต่อโจทย์ ค่าเริ่มต้น 5').setMinValue(3).setMaxValue(8))
+        .addIntegerOption((o) => o.setName('tries').setDescription('ตอบได้กี่ครั้งต่อรอบ ค่าเริ่มต้น 1').setMinValue(1).setMaxValue(3))
+        .addStringOption((o) => o.setName('title').setDescription('ชื่อเหตุการณ์ เช่น หนีหินถล่ม').setMaxLength(60))
+        .addStringOption((o) => o.setName('note').setDescription('คำบรรยายเหตุการณ์').setMaxLength(300)))
+      .addSubcommand((sc) => sc.setName('join').setDescription('เข้าร่วม QTE ของช่องนี้'))
+      .addSubcommand((sc) => sc.setName('leave').setDescription('ออกจาก QTE ของช่องนี้'))
+      .addSubcommand((sc) => sc.setName('ready').setDescription('เตรียมพร้อม / ยกเลิกพร้อม'))
+      .addSubcommand((sc) => sc.setName('remind').setDescription('(DM) ประกาศถามความพร้อม แท็กคนที่ยังไม่พร้อม'))
+      .addSubcommand((sc) => sc.setName('start').setDescription('(DM) เริ่ม QTE (กดได้แม้บางคนยังไม่พร้อม)'))
+      .addSubcommand((sc) => sc.setName('cancel').setDescription('(DM) ยกเลิก QTE ของช่องนี้'))
+      .addSubcommand((sc) => sc.setName('status').setDescription('ดูสถานะ QTE ของช่องนี้'));
+  },
+  async run(i, g) {
+    const sub = i.options.getSubcommand(); const dm = isDM(i.member, g); const uid = i.user.id; const cur = qtes.get(i.channelId);
     if (sub === 'create') {
-      const name = i.options.getString('name', true).trim(); const ex = findArea(g, name);
-      if (ex && ikey(ex.name) === ikey(name)) throw new UErr('มีพื้นที่ชื่อนี้แล้ว');
-      if (Object.keys(g.areas).length >= 50) throw new UErr('มีพื้นที่ได้สูงสุด 50 แห่ง');
-      const a = { id: newId(), name: name.slice(0, 50), temperature: 25, oxygen: 20.9, humidity: null, pressure: null, type: '', description: '', sensation: '' };
-      applyAreaFields(i, a); g.areas[a.id] = a;
-      const ch = i.options.getChannel('channel'); if (ch) g.areaLinks[ch.id] = a.id;
-      logA(g, i, `สร้างพื้นที่ ${a.name}`);
-      return i.reply({ content: `✅ สร้างพื้นที่ **${a.name}** แล้ว${ch ? ` และผูกกับ <#${ch.id}>` : ' — ผูกกับห้องด้วย /envi option: assign'}`, embeds: [areaEmbed(g, a)], flags: EPH });
+      if (!dm) throw new UErr(DMONLY); if (cur) throw new UErr('ช่องนี้มี QTE อยู่แล้ว (ยกเลิกด้วย /qte option: cancel)');
+      const game = { guildId: i.guild.id, channelId: i.channelId, host: uid, phase: 'lobby', cancelled: false, players: new Map(), scores: new Map(), round: null,
+        title: i.options.getString('title') || 'เรียงลูกศร', note: i.options.getString('note') || '', time: i.options.getInteger('time') || 15,
+        rounds: i.options.getInteger('rounds') || 1, length: i.options.getInteger('length') || 5, tries: i.options.getInteger('tries') || 1 };
+      try { game.lobbyMsg = await i.channel.send(qteLobby(game)); } catch { throw new UErr('บอทส่งข้อความในช่องนี้ไม่ได้ — ตรวจสิทธิ์ Send Messages'); }
+      qtes.set(i.channelId, game); return reply(i, '📣 ประกาศ QTE แล้ว — รอผู้เล่นกดเข้าร่วม แล้วกด ▶️ เริ่ม เมื่อพร้อม');
     }
-    if (sub === 'edit') {
-      const a = needArea(g, i.options.getString('area')); applyAreaFields(i, a); logA(g, i, `แก้พื้นที่ ${a.name}`);
-      return i.reply({ content: '✅ แก้ไขแล้ว', embeds: [areaEmbed(g, a)], flags: EPH });
+    if (sub === 'status') {
+      if (!cur) return reply(i, 'ช่องนี้ไม่มี QTE');
+      return reply(i, `🎮 QTE **${cur.title}** — สถานะ: ${{ lobby: 'เปิดรับผู้เล่น', loading: 'กำลังโหลด', play: `กำลังเล่นรอบ ${cur.round?.n}/${cur.rounds}`, between: 'พักระหว่างรอบ' }[cur.phase] || cur.phase} · ผู้เล่น ${cur.players.size} คน`);
     }
-    if (sub === 'delete') {
-      const a = needArea(g, i.options.getString('area')); if (!i.options.getBoolean('confirm', true)) throw new UErr('ยกเลิก (ต้องเลือก confirm = True)');
-      for (const [cid, aid] of Object.entries(g.areaLinks)) if (aid === a.id) delete g.areaLinks[cid];
-      let n = 0;
-      for (const u of Object.values(g.users)) for (const c of Object.values(u.chars)) if (c.env?.areaId === a.id) { c.env.areaId = null; n++; }
-      for (const c of Object.values(g.npcs)) if (c.env?.areaId === a.id) { c.env.areaId = null; n++; }
-      delete g.areas[a.id]; logA(g, i, `ลบพื้นที่ ${a.name}`);
-      return reply(i, `🗑️ ลบพื้นที่ **${a.name}** แล้ว (นำตัวละคร ${n} ตัวออกจากพื้นที่ ระดับผลกระทบที่ติดอยู่ยังคงเดิม)`);
+    if (sub === 'cancel') {
+      if (!dm) throw new UErr(DMONLY); if (!cur) throw new UErr('ช่องนี้ไม่มี QTE'); cur.cancelled = true; qtes.delete(i.channelId);
+      await cur.lobbyMsg?.edit({ content: '', embeds: [new EmbedBuilder().setColor(0x6b7280).setTitle('❌ ยกเลิก QTE แล้ว')], components: [] }).catch(() => {}); return reply(i, '❌ ยกเลิก QTE แล้ว');
     }
-    if (sub === 'set') {
-      const a = needArea(g, i.options.getString('area')); const t = i.options.getNumber('temperature'); const o = i.options.getNumber('oxygen');
-      if (t === null && o === null) throw new UErr('ใส่ temperature และ/หรือ oxygen อย่างน้อยหนึ่งช่อง');
-      if (t !== null) a.temperature = t; if (o !== null) a.oxygen = o; logA(g, i, `ตั้งค่าพื้นที่ ${a.name}`);
-      return reply(i, `✅ **${a.name}** — อุณหภูมิ ${a.temperature ?? '–'} °C · ออกซิเจน ${a.oxygen ?? '–'} %`);
-    }
-    if (sub === 'sensation') {
-      const a = needArea(g, i.options.getString('area')); const t = i.options.getString('sensation', true).trim();
-      a.sensation = t === '-' ? '' : t.slice(0, 1000); logA(g, i, `ตั้งคำบรรยายพื้นที่ ${a.name}`);
-      return i.reply({ content: `✅ ตั้งคำบรรยายของ **${a.name}** แล้ว`, embeds: [areaEmbed(g, a, false)], flags: EPH });
-    }
-    if (sub === 'assign' || sub === 'unassign') {
-      const ch = i.options.getChannel('channel') || i.channel;
-      if (sub === 'unassign') { if (!g.areaLinks[ch.id]) throw new UErr('ที่นี่ยังไม่ได้ผูกพื้นที่ไว้'); delete g.areaLinks[ch.id]; save(); return reply(i, `🔗 ยกเลิกการผูกพื้นที่ของ <#${ch.id}> แล้ว`); }
-      const a = needArea(g, i.options.getString('area')); g.areaLinks[ch.id] = a.id; logA(g, i, `ผูกพื้นที่ ${a.name} กับ ${ch.name}`);
-      const kind = ch.type === ChannelType.GuildCategory ? 'Category' : ch.isThread?.() ? 'Thread' : 'Channel';
-      return reply(i, `🔗 ผูก **${a.name}** กับ ${kind} <#${ch.id}> แล้ว (ลำดับความสำคัญ: Thread > Channel > Category)`);
-    }
-    if (sub === 'info') return i.reply({ embeds: [areaEmbed(g, areaOrHere())], flags: EPH });
-    if (sub === 'occupants') {
-      const a = areaOrHere(); const rows = [];
-      for (const [uid, u] of Object.entries(g.users)) for (const c of Object.values(u.chars)) if (c.env?.areaId === a.id) rows.push(`• **${c.name}** (<@${uid}>) — ${sevShort(c)}`);
-      for (const n of Object.values(g.npcs)) if (n.env?.areaId === a.id) rows.push(`• 🎭 **${n.name}** — ${sevShort(n)}`);
-      return i.reply({ content: `📍 **${a.name}** — ตัวละครในพื้นที่ ${rows.length} ตัว\n${rows.join('\n') || 'ไม่มี'}`.slice(0, 1900), flags: EPH, allowedMentions: { parse: [] } });
-    }
-    const t = pickTarget(i, g, dm); const ent = t.ent; const v = envOf(ent); const who = t.owner ? `${ent.name} (<@${t.owner}>)` : `🎭 ${ent.name}`;
-    if (sub === 'enter') {
-      const r = resolveArea(g, i.channel); if (!r) throw new UErr('ห้อง/เธรดนี้ยังไม่มีสภาพแวดล้อม — ให้ DM ผูกพื้นที่ด้วย /envi option: assign');
-      const moved = v.areaId && v.areaId !== r.area.id; v.areaId = r.area.id; save();
-      const e = areaEmbed(g, r.area, false).setFooter({ text: `${ent.name} เข้าสู่พื้นที่` });
-      const hit = Object.keys(ENVK).filter((k) => v[k] > 0).map((k) => `${ENVK[k].icon} ${ENVK[k].name} L${v[k]} ${SEV[v[k]].n}`);
-      if (hit.length) e.addFields({ name: 'ผลกระทบที่ยังติดอยู่', value: hit.join('\n') });
-      return i.reply({ content: `🚪 **${who}** เข้าสู่ **${r.area.name}**${moved ? ' (ย้ายจากพื้นที่เดิม)' : ''}`, embeds: [e], allowedMentions: { parse: [] } });
-    }
-    if (sub === 'leave') {
-      if (!v.areaId) throw new UErr('ตัวละครนี้ไม่ได้อยู่ในพื้นที่ใด'); const a = g.areas[v.areaId]; v.areaId = null; save();
-      const any = Object.keys(ENVK).some((k) => v[k] > 0);
-      return i.reply({ content: `🚶 **${who}** ออกจาก **${a?.name || 'พื้นที่'}** แล้ว${any ? ' — ระดับผลกระทบยังคงอยู่จนกว่า DM จะลด' : ''}`, allowedMentions: { parse: [] } });
-    }
-    if (sub === 'status' || sub === 'severity') {
-      const a = v.areaId ? g.areas[v.areaId] : null; const m = effMod(ent, g);
-      const e = new EmbedBuilder().setColor(0x0ea5e9).setTitle(`📍 สภาพแวดล้อมของ ${ent.name}`)
-        .setDescription(`${a ? `อยู่ที่ **${a.name}** — ${a.temperature ?? '–'} °C · O₂ ${a.oxygen ?? '–'} %${a.sensation ? `\n*${a.sensation}*` : ''}` : 'ยังไม่ได้เข้าพื้นที่ใด (ใช้ /envi option: enter)'}\n\n${sevLines(ent).join('\n')}\nรวมปรับแต้มเต๋า: **${m ? `${fmtMod(m)} 🎲` : '0'}**`);
-      return i.reply({ embeds: [e], flags: EPH });
-    }
-    // increase / decrease / set-severity / reset  (DM เท่านั้น — ตรวจแล้วด้านบน)
-    if (sub === 'reset') {
-      const k = i.options.getString('stress'); if (k && !ENVK[k]) throw new UErr('เลือกชนิดผลกระทบ: heat / cold / oxy');
-      for (const x of k ? [k] : Object.keys(ENVK)) v[x] = 0; save(); logA(g, i, `รีเซ็ตผลกระทบของ ${ent.name}`);
-      return post(`🧯 รีเซ็ตผลกระทบ${k ? ` ${ENVK[k].name}` : 'ทุกชนิด'} ของ **${who}** แล้ว`, ent);
-    }
-    const k = stressKey(); const before = v[k]; let after;
-    if (sub === 'set-severity') after = i.options.getInteger('level', true);
-    else { const amt = i.options.getInteger('amount') || 1; after = before + (sub === 'increase' ? amt : -amt); }
-    after = clamp(after, 0, 4);
-    let dmgLine = ''; const dmg = i.options.getString('damage');
-    if (dmg && g.settings.features.hp) { const r = evalFormula(dmg, { g, char: ent }); const hp0 = ent.hp; ent.hp = Math.max(0, ent.hp - Math.max(0, r.total)); dmgLine = `\n❤️ HP ${hp0} → **${ent.hp}**/${ent.maxhp} (−${Math.max(0, r.total)})`; }
-    v[k] = after; save(); logA(g, i, `${ENVK[k].name} ของ ${ent.name}: L${before} → L${after}`);
-    return post(`${ENVK[k].icon} **${who}** ${ENVK[k].name}: L${before} → **L${after} ${SEV[after].n}**${SEV[after].mod ? ` (${fmtMod(SEV[after].mod)} 🎲)` : ''}${dmgLine}`, ent);
+    const game = qteLobbyFor(i, g); const refresh = () => game.lobbyMsg.edit(qteLobby(game)).catch(() => {});
+    if (sub === 'join') { if (game.players.has(uid)) throw new UErr('คุณเข้าร่วมแล้ว'); if (game.players.size >= 30) throw new UErr('เต็มแล้ว (สูงสุด 30 คน)'); game.players.set(uid, { ready: false }); await refresh(); return reply(i, '🙋 เข้าร่วม QTE แล้ว — กดปุ่ม ✅ ในประกาศเมื่อพร้อม (หรือ /qte option: ready)'); }
+    if (sub === 'leave') { game.players.delete(uid); await refresh(); return reply(i, '🚪 ออกจาก QTE แล้ว'); }
+    if (sub === 'ready') { const p = game.players.get(uid); if (!p) throw new UErr('เข้าร่วมก่อนด้วย /qte option: join'); p.ready = !p.ready; await refresh(); return reply(i, p.ready ? '✅ คุณพร้อมแล้ว' : '⏳ ยกเลิกสถานะพร้อมแล้ว'); }
+    if (!dm) throw new UErr(DMONLY);
+    if (sub === 'remind') { await qteRemind(game, i.channel); return reply(i, '📣 ประกาศถามความพร้อมแล้ว'); }
+    if (sub === 'start') { if (!game.players.size) throw new UErr('ยังไม่มีผู้เข้าร่วม'); runQte(game, i.channel).catch((e) => { lastError = { t: Date.now(), where: 'qte', msg: String(e?.message || e) }; console.error(e); }); return reply(i, '▶️ เริ่ม QTE แล้ว'); }
+    return undefined;
   },
 });
 
@@ -1910,7 +2293,7 @@ COMMANDS.push({
       if (i.options.getString('confirm', true) !== 'RESET') throw new UErr('พิมพ์คำว่า RESET (ตัวพิมพ์ใหญ่) ในช่อง confirm เพื่อยืนยัน');
       await safeBackup(i.guild, g, 'ก่อนล้างข้อมูล'); const sc = i.options.getString('scope', true);
       if (sc === 'characters') { g.users = {}; g.combats = {}; g.msgMap = {}; } else if (sc === 'npcs') { g.npcs = {}; g.combats = {}; } else if (sc === 'items') g.items = {};
-      else { g.users = {}; g.items = {}; g.npcs = {}; g.effects = {}; g.areas = {}; g.areaLinks = {}; g.combats = {}; g.msgMap = {}; }
+      else { g.users = {}; g.items = {}; g.npcs = {}; g.effects = {}; g.areas = {}; g.areaLinks = {}; g.keywords = {}; g.combats = {}; g.msgMap = {}; }
       logA(g, i, `ล้างข้อมูล (${sc})`); return say('🧹 ล้างข้อมูลแล้ว (สำรองก่อนล้างไว้ให้แล้ว)');
     }
   },
@@ -1928,6 +2311,7 @@ async function autocomplete(i) {
     case 'character': list = Object.values(u?.chars || {}).map((c) => c.name); break;
     case 'npc': list = Object.values(g.npcs).map((n) => n.name); break;
     case 'area': list = Object.values(g.areas).map((a) => a.name); break;
+    case 'kwname': list = Object.values(g.keywords).map((k) => k.name); break;
     case 'item': list = i.commandName === 'dm' ? Object.values(g.items).map((x) => x.name) : Object.values(activeChar(g, i.user.id)?.inv || {}).map((x) => x.name); break;
     case 'target': case 'attacker': list = (g.combats[i.channelId]?.order || []).map((e) => e.name); break;
     case 'name': if (i.commandName === 'status') list = Object.values(g.effects).map((x) => x.name); break;
@@ -1942,8 +2326,11 @@ async function autocomplete(i) {
 }
 
 async function handleComponent(i) {
-  const g = G(i.guild.id); const [p, a, b, c] = i.customId.split(':');
+  const g = G(i.guild.id); const [p, a, b, c, d] = i.customId.split(':');
   if (p === 'ap') return adminComponent(i, g, a);
+  if (p === 'qt') return qteComponent(i, g, a);
+  if (p === 'ev') return envComponent(i, g, a, b, c, d);
+  if (p === 'evm' && i.isModalSubmit()) return envModal(i, g, a, b);
   if (p === 'rl') return rollComponent(i, g, a, b);
   if (p === 'rm' && i.isModalSubmit()) return rollModal(i, g, a, b);
   if (p === 'cb') return combatComponent(i, g, a, b);
@@ -2008,10 +2395,18 @@ client.on('interactionCreate', async (i) => {
 
 client.on('messageCreate', (msg) => {
   if (!msg.guild || msg.author.bot || msg.webhookId || msg.system) return;
-  const g = G(msg.guild.id); const s = g.settings;
-  if (!s.modules.autosay || !s.autosay.enabled || s.paused) return;
-  if (!autosayCovers(g, msg.channel)) return;
-  enqueue(msg.channel.id, () => handleAutosay(msg, g));
+  const g = G(msg.guild.id); const s = g.settings; if (s.paused) return;
+  // ระหว่างรอบ QTE: คำตอบของผู้เล่นที่เข้าร่วมจะอ่านจากข้อความจริง (ไม่ถูก Auto Say แทนที่) เพื่อให้บอทติ๊ก ✅/❌ ได้
+  const qg = qtes.get(msg.channelId);
+  if (qg && qg.phase === 'play' && qg.players.has(msg.author.id)) { enqueue(msg.channel.id, () => qteAnswer(msg, qg)); return; }
+  const auto = s.modules.autosay && s.autosay.enabled && autosayCovers(g, msg.channel);
+  const text = msg.content || '';
+  const maybeKw = s.modules.keyword && /<@!?\d+>/.test(text) && /[+\-=]\s*[\p{L}\p{M}\p{N}_]/u.test(text);
+  if (!auto && !maybeKw) return;
+  enqueue(msg.channel.id, async () => {
+    const replaced = auto ? await handleAutosay(msg, g) : false;
+    if (!replaced) { const kw = await runKeywords(msg, g, text); if (kw) await postKeywordResult(msg, kw); }
+  });
 });
 
 client.login(TOKEN).catch((e) => {
